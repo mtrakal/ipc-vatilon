@@ -67,3 +67,23 @@ Serial Number: B5E615C45C1C1851
 Uboot Version: uboot-2016-15
 Kernel Version: linux-4.9-11
 Software Version: V1.13.23-20240524
+---
+
+## OpenIPC port status (per board)
+
+These cameras are all Fullhan-based. Detailed, build-oriented notes for an OpenIPC port/verification
+are in each board folder:
+
+| Board | SoC | Sensor | Kernel | OpenIPC target | Status | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **PB1** (IF56N) | FH8852 / FH8856 **V100** | GC4653 | 3.0.8 | `fh8856v100-nor-lite` | **works** | [pb1/OPENIPC_PORT.md](pb1/OPENIPC_PORT.md) |
+| **PB4** | FH8856 **V200** | GC4653 | 4.9.129 | `fh8856v200-nor-lite` | build exists, **not yet run on HW** | [pb4/OPENIPC_PORT.md](pb4/OPENIPC_PORT.md) |
+
+Key finding: OpenIPC/firmware already ships both Fullhan targets, including the V200 drivers
+(`xbus_rpc.ko`, the `rtthread_arc_FH885xV200.bin` ARC firmware) and the GC4653 sensor lib/params.
+The V200 work is a **board bring-up** (GPIO map, partitions, bootargs, boot verification), not a SoC
+port — see `pb4/OPENIPC_PORT.md` for the filled-in hardware descriptor and open items.
+
+Tooling used to collect this (read-only, telnet :2360): [tools/dump_camera.py](tools/dump_camera.py)
+(full-flash backup, double-read + byte-compared) and [tools/recon_camera.py](tools/recon_camera.py)
+(board-profile recon).
