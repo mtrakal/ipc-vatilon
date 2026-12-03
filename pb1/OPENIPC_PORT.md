@@ -128,6 +128,10 @@ PB1 specifics:
   3. `flashcp` of 0x7F0000–0x7FFFFF from the camera's stock backup into mtd5 `factory`; the read-back was identical.
   4. A reboot: the listener received **3× `try`** (`product='IF56N'`, MAC `f6:3a:80:15:e5:84`), and OpenIPC
      came up normally.
+- **No-op transfer test (2026-12-04), PASSED.** `tools/fh_bootupdate.py flash` sent the first
+  64 KiB of a fresh boot-partition dump (`--size 0x10000 --camera-ip 10.0.1.255`), then the
+  camera was rebooted. Full protocol: start, ready, 64/64 blocks acked, CRC OK, programming
+  100 %, done. OpenIPC then booted. The flash was unchanged: identical blocks are skipped.
 
   For another PB1 already on OpenIPC, the same steps apply. Only restore the factory block from
   **that camera's own** stock backup: it carries its factory MAC.

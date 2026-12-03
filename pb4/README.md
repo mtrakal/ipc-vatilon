@@ -23,6 +23,48 @@ telnet 10.0.0.33 2360
 root:ipc@hs66
 ```
 
+## Installing OpenIPC (FH8856 V200 / GC4653)
+
+**Full step-by-step procedure, requirements and recovery:
+[OPENIPC_PORT.md → How to install OpenIPC on a PB4](OPENIPC_PORT.md#how-to-install-openipc-on-a-pb4-current-procedure-2026-12-04).**
+Board facts (flash layout, env, GPIO, sensor, findings) are in [OPENIPC_PORT.md](OPENIPC_PORT.md).
+
+Not run end to end on a PB4 yet:
+- the OpenIPC userland runs on the PB4 (RAM test);
+- the network flasher works on a PB1 (no-op transfer passed);
+- OpenIPC booting from flash on a PB4 is still unproven.
+
+**You need:**
+- a PC with **Python 3** in the **same L2 segment** as the camera (the vendor U-Boot's network flasher
+  uses a limited broadcast, UDP 10088);
+- **ncat** (Nmap) for the backup;
+- `openipc.fh8856v200-nor-lite.tgz` (OpenIPC release `latest`), and from its rootfs `flashcp`,
+  `fw_printenv` and `libc.so`;
+- a way to power-cycle the camera (PoE).
+
+UART is optional.
+
+**Scripts:**
+
+| Script | Role |
+| --- | --- |
+| [`flash_openipc_pb4_v200.py`](flash_openipc_pb4_v200.py) | Dry run: verified 8 MB backup over the stock telnet, env read test, vendor MAC, UART recipe. Never writes |
+| [`../tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) | `listen` / `flash` / `build-pb4`: talks to the vendor U-Boot's `bootupdate` (no UART); builds the OpenIPC image and restores stock |
+| [`../tools/pb4_ram_test.py`](../tools/pb4_ram_test.py) | Runs the OpenIPC majestic from RAM on a stock PB4 (no flash) |
+
+**In short:**
+1. Dry run → backup `flash_8M.bin` (keep it, one per camera).
+2. *(optional)* `fh_bootupdate.py listen` + reboot → the camera's broadcast is seen.
+3. `fh_bootupdate.py flash --size 0x10000` (no-op) → proves network recovery on this PB4.
+4. `fh_bootupdate.py build-pb4` → `pb4_openipc.bin` (vendor U-Boot kept, env rewritten:
+   `bootcmd=bootupdate; sleep 3; …`, `mtdparts=…,640k(rootfs_data),64k(factory)`).
+5. `fh_bootupdate.py flash --allow-env-block` → **power-cycle after `DONE`**.
+6. SSH `root`/`12345`, change the password, run the checks.
+7. If it does not boot, `flash` the stock backup back the same way.
+
+The vendor U-Boot is never rewritten: it is the recovery path. Do not install the OpenIPC U-Boot on
+this board (see OPENIPC_PORT.md).
+
 ```
 # tftp -l /dev/mtd0 -r mtd0 -p 10.0.0.27
 # tftp -l /dev/mtd1 -r mtd1 -p 10.0.0.27

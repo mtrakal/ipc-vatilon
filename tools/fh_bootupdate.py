@@ -326,7 +326,7 @@ def main():
     p.add_argument("--block", type=int, default=1024, help="payload per data packet (divides 64 KiB, <= 1024 is safe)")
     p.add_argument("--bind", default="")
     p.add_argument("--mac", help="only answer the camera with this MAC (from `listen`)")
-    p.add_argument("--camera-ip", help="send to this IP instead of 255.255.255.255 (testing)")
+    p.add_argument("--camera-ip", help="send to this IP instead of 255.255.255.255; on a multi-NIC PC use the LAN's subnet broadcast (e.g. 10.0.1.255) so the replies leave via the right card")
     p.add_argument("--server-ip", help="value for the camera's serverip (default 0.0.0.0, unused)")
     p.add_argument("--reply-ip", help="where the camera sends to (default 255.255.255.255)")
     p.add_argument("--timeout", type=int, default=180, help="seconds to wait for the camera's try")

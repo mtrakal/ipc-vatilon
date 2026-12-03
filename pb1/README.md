@@ -517,8 +517,9 @@ The migration script now does both from the start.
 ### 8. Status
 - Camera on OpenIPC at its original IP (original MAC via `ethaddr`). `bootcmd` has `bootupdate;
   sleep 3;`, and the factory block is restored.
-- Open: run the full `fh_bootupdate.py flash` transfer once on hardware (so far only against a
-  simulator). Start with the no-op test: `--size 0x10000` from a fresh dump.
+- `fh_bootupdate.py flash` no-op test on this camera (2026-12-04): **passed**. The whole protocol
+  ran on hardware, nothing was written (identical block), and OpenIPC booted on. Still open:
+  a transfer that really changes blocks.
 
 ---
 
