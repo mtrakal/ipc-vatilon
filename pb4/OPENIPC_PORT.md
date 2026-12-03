@@ -117,6 +117,50 @@ baudrate=115200  phymode=RMII
 A second **factory/recovery** env also exists: `root=/dev/ram0`, `sf read 0xA1000000 0x80000
 0x300000; bootm`, `bootdelay=3`.
 
+## Live env write-test (`--check-env`, 2026-12-03)
+
+`fw_setenv`/`fw_printenv` are the **OpenIPC u-boot-tools** build (uploaded to `/tmp`
+with the musl loader), not the camera's own — confirmed by a binary diff against the
+PB1 copy: same 30428 B, identical ELF arch (`ARM EABI5 musl PIE`) and section layout,
+differing in only 32 bytes (build-batch noise). So the result below is about the
+hardware, not the binary.
+
+**READ works** (env located at 0x4F000, sector 0x1000 so the boundary check passes):
+
+```
+[check-env] live bootargs = mem=36M console=ttyS0,115200 root=/dev/mtdblock2 rootfstype=squashfs quiet mtdparts=spi0.0:320K(uboot),2560K(kernel),4352K(appfs),576K(custom),320K(config),64K(data)
+[check-env] live bootcmd  = bootupdate;sf probe 0;sf read 0xa1000000 0x50000 0x280000;bootm 0xa1000000
+[check-env] READ OK at 0x4F000.
+```
+
+**WRITE fails** (throwaway var via the uploaded `fw_setenv`, then read back):
+
+```
+[check-env]   fw_setenv output: 1
+MTD erase error on /dev/mtd0: Invalid argument
+Error: can't write fw_env to flash
+[check-env]   read back oipc_envcheck = None
+[check-env] RESULT: WRITE did NOT persist -- fw_setenv cannot erase the 4 KiB sub-block env.
+```
+
+**Why, and why PB1 differs** (PB1 writes fine with the same tool):
+
+| | PB1 (write OK) | PB4 (write EINVAL) |
+|---|---|---|
+| env offset | `0x40000` — 64 KiB-aligned | `0x4F000` — mid-block, unaligned |
+| env size | `0x10000` (whole erase block) | `0x1000` (4 KiB sub-block) |
+| kernel / MTD | 3.0.8 `spi_flash` — 4 KiB erase OK | 4.9.129 `spi0.0`/m25p80 — **64 KiB erase only** |
+| `fw_setenv` | OpenIPC u-boot-tools | **same** OpenIPC u-boot-tools |
+
+`fw_setenv` must erase the flash sector under the env. On PB4 the V200 kernel's MTD
+only erases in 64 KiB units, and the vendor env is a 4 KiB slot at an unaligned
+0x4F000, so `MEMERASE` returns `EINVAL` and nothing is written (no corruption — the
+erase is refused before any write). Vendor U-Boot reads env from 0x4F000 and we keep
+vendor U-Boot, so there is no in-Linux path to set it. **-> bootargs/bootcmd/ethaddr
+for OpenIPC must be set from U-Boot over UART (`setenv`/`saveenv`).** After OpenIPC is
+flashed its own env is a 64 KiB-aligned block at 0x40000 (like PB1), so post-flash
+`fw_setenv` works normally.
+
 ## Driver load order + memory map (stock `/usr/app/driver/load_driver.sh`)
 
 ```sh
