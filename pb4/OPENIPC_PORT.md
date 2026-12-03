@@ -105,7 +105,7 @@ GPIO39, GPIO40** across two banks (`gpiochip0`, `gpiochip32`).
 | 13 | **sensor reset** | confirmed (`load_driver.sh set_gpio 13`) |
 | 0, 1 | IR-cut filter (H-bridge pair) | likely — same as V100 PB1 |
 | 2, 3 | day/night sense / IR-cut feedback | likely — same as V100 PB1 |
-| 26, 39, 40 | IR-LED / white-LED / status-LED | **needs confirmation** (V100 used GPIO20 for IR-LED; V200 differs) |
+| 26, 39, 40 | IR-LED / white-LED / status-LED | **needs confirmation** (on V100 the IR illuminator is GPIO7 and the white lamp GPIO11, both active-HIGH, bench-confirmed; V200 pin numbers differ) |
 
 The exact pin→function for 26/39/40 is hard-coded in the vendor `ipcam` binary (not in any config
 file). `ipcam.conf` hints: `lamp_type=2`, `led_enable=0`, `led_brightness=40`,

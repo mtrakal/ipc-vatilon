@@ -36,22 +36,24 @@ mtdparts=spi_flash:320K(uboot),2560K(kernel),4096K(appfs),832K(custom),320K(conf
 ```
 OpenIPC map in use: `spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)`.
 
-## GPIO map — and a correction for OpenIPC/majestic
+## GPIO map (bench-confirmed)
 
-Stock app exports (`/sys/class/gpio`): **GPIO0, GPIO1, GPIO2, GPIO3, GPIO13, GPIO20** (gpiochip0 +
-gpiochip32).
+Night-mode mapping verified on hardware — each pin was toggled and the result watched:
 
-| GPIO | Function (stock) |
-| --- | --- |
-| 0, 1 | IR-cut filter (H-bridge pair) |
-| 2, 3 | day/night sense / IR-cut feedback |
-| 13 | sensor reset (confirmed in `load_driver.sh`) |
-| 20 | **IR-LED** |
+| GPIO | Function | Active |
+| --- | --- | --- |
+| 0 | IR-cut filter — **closing** coil (pulls the filter in for daylight) | — |
+| 1 | IR-cut filter — **opening** coil (swings the filter out at night) | — |
+| 7 | **Night illuminator** — the IR-LED (main night light) | on = HIGH |
+| 11 | **White light** — a separate white lamp beside the illuminator | on = HIGH |
+| 13 | sensor reset (also in `load_driver.sh`) | — |
 
-**Correction:** the stock firmware drives the **IR-LED on GPIO20** and does **not** use GPIO7 or
-GPIO11. The OpenIPC/majestic night-mode config for this board was set with GPIO7/11 (and
-`lightSensorPin:2`), which do not match the hardware. Recommend aligning majestic to the stock pins
-(IR-LED = 20) and using luma-based night mode (see day/night below).
+This **matches OpenIPC/majestic's existing GPIO7/11 night config** — keep those pins (IR illuminator
+on 7, white lamp on 11, both active-HIGH; IR-cut H-bridge coils on 0/1). **No photocell is wired**
+(day/night is image-based — see below), so drop `lightSensorPin`/`lightMonitor`.
+
+(GPIO20 appeared in an earlier exported-pin snapshot and an earlier draft of this file wrongly
+called it the IR-LED — it does **not** drive any lamp; ignore it.)
 
 ## Day / night = image-based (no light sensor wired)
 
