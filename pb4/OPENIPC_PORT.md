@@ -201,7 +201,10 @@ MAC up before flashing.
    (so the `sleep 3;` bootcmd prefix + Ctrl-C works over UART) AND prints *"Hit any key to stop
    autoboot"* (a key during bootdelay also drops to the prompt). The **saved env is a 4 KiB block
    at flash 0x4F000** (CRC32-valid), not 0x40000 — the migration script uses
-   `fw_env.config = /dev/mtd0 0x4F000 0x1000 0x10000`. Still bench-confirm the actual flashed boot.
+   **Linux `fw_setenv` CANNOT write this env** (the 4 KiB block sits inside a 64 KiB erase block and
+   is not aligned to it — verified live: *"Environment does not start on (erase) block boundary"*), so
+   **set bootargs/bootcmd/ethaddr from U-Boot** (`setenv`/`saveenv`) — i.e. the V200 flash is UART-only.
+   `--check-env` reads the env (sector 0x1000) to confirm the location. Still bench-confirm the boot.
 
 Full flash dumps and per-partition images are in this folder (`mtd/`, `mtd_version/`). Matches the
 PB4 / FH8856V200 report in **OpenIPC/firmware#1610**.
@@ -209,11 +212,12 @@ PB4 / FH8856V200 report in **OpenIPC/firmware#1610**.
 ## Migration script (`flash_openipc_pb4_v200.py`)
 
 A migrator adapted from the proven PB1 (V100) one, with the V200 specifics baked in
-(partition table, **64 KiB** `fw_env.config` sector, `uImage.fh8856v200` / `rootfs.squashfs.fh8856v200`,
-`sleep 3` UART recovery, MAC preservation). **It is DRY-RUN by default** and a live flash needs
-both `--execute` and `--force-unverified`: the OpenIPC V200 **userland is now proven on hardware**
-(RAM test), but the **boot path is unverified** and the live-flash mechanics are V100-tuned → still a
-real brick risk. Keep the dry-run default and have UART recovery ready.
+(verified partition table, env at **0x4F000** (4 KiB), `uImage.fh8856v200` / `rootfs.squashfs.fh8856v200`,
+`mtdparts=spi0.0:`, `mem=36M`, `sleep 3` UART recovery, MAC preservation). **It is DRY-RUN by default.**
+The OpenIPC V200 **userland is proven on hardware** (RAM test), but the **boot-from-flash is unverified**.
+**On V200 the flash is UART-only**: telnet `--execute` is refused because Linux `fw_setenv` cannot
+write the sub-erase-block env at 0x4F000. Use `--check-env` to confirm the env, the **dry run** for a
+verified backup + the printed **U-Boot/TFTP recipe**, then flash from the U-Boot prompt.
 
 Get the image (OpenIPC/firmware release `latest`):
 `openipc.fh8856v200-nor-lite.tgz` → extract `uImage.fh8856v200` + `rootfs.squashfs.fh8856v200`;

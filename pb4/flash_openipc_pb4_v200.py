@@ -55,10 +55,12 @@ ENV_OFF, ENV_SIZE = 0x4F000, 0x1000
 KERN_OFF, KERN_MAX = 0x50000, 0x200000
 ROOT_OFF, ROOT_MAX = 0x250000, 0x500000
 RDATA_OFF = 0x750000
-# fw_env.config: env @0x4F000, env size 0x1000 (4 KiB), FLASH SECTOR 0x10000 (64 KiB).
-# fw_utils read-modify-writes the whole 64 KiB sector (0x40000..0x50000), preserving the
-# rest of it. Getting the offset/size wrong corrupts the env -> non-booting camera.
-FW_ENV_CONFIG = "/dev/mtd0 0x4F000 0x1000 0x10000\n"
+# fw_env.config: env @0x4F000, env size 0x1000 (4 KiB). The 4th field (sector) is 0x1000 so
+# fw_printenv's "starts on erase-block boundary" check passes (0x4F000 is 4 KiB-aligned) and
+# the env READS cleanly -- this is used only by --check-env to confirm the location. It is NOT
+# used to WRITE: the real flash erase block is 64 KiB (/proc/mtd), so Linux fw_setenv cannot
+# erase just the 4 KiB env here; the env is written from U-Boot (setenv/saveenv) instead.
+FW_ENV_CONFIG = "/dev/mtd0 0x4F000 0x1000 0x1000\n"
 # bootargs vs the V100/PB1 script, TWO V200-specific changes:
 #  * mtdparts device name is `spi0.0` (NOT `spi_flash`): the V200 kernel (4.9.129,
 #    CONFIG_SPI_FH + M25P80) registers the NOR as `spi0.0` -- confirmed on the stock
@@ -224,23 +226,19 @@ def fw_getvar(env, key):
     return None
 
 def check_env(cam, ip, openipc_dir):
-    # NON-FLASH empirical check of fw_env.config: upload fw_printenv/libc.so, READ the live
-    # U-Boot env (a wrong offset/size prints garbage -> upload_tools raises), then a throwaway
-    # WRITE round-trip to prove read+write at ENV_OFF (0x4F000). bootargs/bootcmd are untouched.
+    # NON-FLASH, READ-ONLY confirmation of the env LOCATION. A wrong offset/size prints
+    # garbage and upload_tools raises. We do NOT write: the vendor env is a 4 KiB block at
+    # 0x4F000, inside a 64 KiB erase block and not aligned to it, so Linux fw_setenv refuses
+    # it ("Environment does not start on (erase) block boundary") and a forced erase would
+    # wipe the surrounding U-Boot region. The env is written from U-Boot (saveenv) instead.
     print("\n[check-env] reading the LIVE U-Boot env with fw_env.config = %s"%FW_ENV_CONFIG.strip())
     env = upload_tools(cam, ip, openipc_dir)          # raises if fw_printenv cannot read bootcmd=
     print("-"*70); print(env.strip()); print("-"*70)
     print("[check-env] live bootargs = %s"%fw_getvar(env,"bootargs"))
     print("[check-env] live bootcmd  = %s"%fw_getvar(env,"bootcmd"))
-    print("[check-env] write round-trip (throwaway var 'oipc_envcheck'; bootargs/bootcmd untouched) ...")
-    cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck HELLO4F000")
-    v = fw_getvar(fw_printenv(cam),"oipc_envcheck"); print("[check-env]   set   -> read back: %r"%v)
-    cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck")   # delete it
-    gone = fw_getvar(fw_printenv(cam),"oipc_envcheck") is None; print("[check-env]   unset -> removed: %s"%gone)
-    if v=="HELLO4F000" and gone:
-        print("[check-env] RESULT: OK -- env READ+WRITE at 0x4F000 works, fw_env.config is correct.")
-    else:
-        print("[check-env] RESULT: FAIL -- round-trip mismatch; fw_env.config is WRONG. Do NOT flash via telnet.")
+    print("[check-env] RESULT: env READS cleanly at 0x4F000 (location confirmed). Linux fw_setenv")
+    print("[check-env] CANNOT write it (sub-erase-block offset) -> set bootargs/bootcmd from U-Boot")
+    print("[check-env] with setenv/saveenv (see the printed UART/TFTP recipe). This is expected.")
 
 def push_to_file(cam, ip, port, localpath, remotefile):
     cam.run("printf 'exec cat > %s\\n' > /tmp/w.sh"%remotefile)
@@ -319,12 +317,17 @@ def print_uart_recipe(mac):
     print("setenv ipaddr 192.168.1.10; setenv serverip 192.168.1.2")
     print("setenv bootargs '%s'"%BOOTARGS)
     print("setenv bootcmd '%s'"%BOOTCMD)
+    if mac:
+        print("setenv ethaddr %s      # keep the original MAC -> same DHCP IP"%mac)
+        print("                       #   (set it HERE in U-Boot; OpenIPC's fw_setenv can't write")
+        print("                       #    this 4 KiB sub-block env later, so do it now)")
     print("saveenv")
     print("tftp 0xa1000000 uImage.fh8856v200;      sf probe 0; sf erase 0x50000 0x200000;  sf write 0xa1000000 0x50000 ${filesize}")
     print("tftp 0xa1000000 rootfs.squashfs.fh8856v200; sf erase 0x250000 0x500000; sf write 0xa1000000 0x250000 ${filesize}")
     print("sf erase 0x750000 0xb0000      # wipe rootfs_data (old config/mac)")
     print("reset")
-    if mac: print("# after first boot, keep the original IP:  fw_setenv ethaddr %s  && reboot"%mac)
+    print("# recovery if it does not boot: power-cycle, hit a key at 'Hit any key to stop autoboot'")
+    print("# (or Ctrl-C during the bootcmd 'sleep 3'), then re-run the tftp/sf lines above.")
     print("="*74+"\n")
 
 def main():
@@ -340,10 +343,15 @@ def main():
     a=ap.parse_args(); NCAT=a.ncat
     if not os.path.exists(NCAT): sys.exit("ncat not found at %s (pass --ncat)"%NCAT)
     live = a.execute
-    if live and not a.force_unverified:
-        sys.exit("REFUSING --execute without --force-unverified: the OpenIPC V200 build has not been\n"
-                 "proven on hardware and this flow is V100-tuned. Re-run the dry run, use the printed\n"
-                 "UART recipe, and only add --force-unverified when you accept the brick risk.")
+    if live:
+        sys.exit("REFUSING telnet --execute on the V200. The vendor U-Boot env is a 4 KiB block at\n"
+                 "0x4F000, inside a 64 KiB erase block and NOT aligned to it, so Linux fw_setenv cannot\n"
+                 "write it (verified live: 'Environment does not start on (erase) block boundary'). The\n"
+                 "env-set step would fail and the script would roll back -- telnet cannot complete the\n"
+                 "migration on V200. Flash from U-Boot over UART instead:\n"
+                 "  1) run the DRY RUN (no --execute) -> verified backup + the printed UART/TFTP recipe,\n"
+                 "  2) confirm the env location with --check-env,\n"
+                 "  3) follow the UART recipe (its setenv/saveenv writes the 4 KiB env correctly).")
     print("#"*74)
     print("# PB4 / FH8856 V200 -> OpenIPC    %s"%("LIVE FLASH (--execute)" if live else "DRY RUN (no writes)"))
     print("#"*74)
