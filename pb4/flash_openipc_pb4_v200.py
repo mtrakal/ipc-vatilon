@@ -218,6 +218,29 @@ def upload_tools(cam, ip, openipc_dir):
     if "bootcmd=" not in env: raise RuntimeError("fw_printenv does not work:\n"+env)
     print("[tools] OK -- fw_printenv reads env"); return env
 def fw_printenv(cam): return cam.run("/tmp/libc.so /tmp/fw_printenv -c /tmp/fw_env.config 2>&1")
+def fw_getvar(env, key):
+    for l in env.splitlines():
+        if l.startswith(key+"="): return l[len(key)+1:]
+    return None
+
+def check_env(cam, ip, openipc_dir):
+    # NON-FLASH empirical check of fw_env.config: upload fw_printenv/libc.so, READ the live
+    # U-Boot env (a wrong offset/size prints garbage -> upload_tools raises), then a throwaway
+    # WRITE round-trip to prove read+write at ENV_OFF (0x4F000). bootargs/bootcmd are untouched.
+    print("\n[check-env] reading the LIVE U-Boot env with fw_env.config = %s"%FW_ENV_CONFIG.strip())
+    env = upload_tools(cam, ip, openipc_dir)          # raises if fw_printenv cannot read bootcmd=
+    print("-"*70); print(env.strip()); print("-"*70)
+    print("[check-env] live bootargs = %s"%fw_getvar(env,"bootargs"))
+    print("[check-env] live bootcmd  = %s"%fw_getvar(env,"bootcmd"))
+    print("[check-env] write round-trip (throwaway var 'oipc_envcheck'; bootargs/bootcmd untouched) ...")
+    cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck HELLO4F000")
+    v = fw_getvar(fw_printenv(cam),"oipc_envcheck"); print("[check-env]   set   -> read back: %r"%v)
+    cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck")   # delete it
+    gone = fw_getvar(fw_printenv(cam),"oipc_envcheck") is None; print("[check-env]   unset -> removed: %s"%gone)
+    if v=="HELLO4F000" and gone:
+        print("[check-env] RESULT: OK -- env READ+WRITE at 0x4F000 works, fw_env.config is correct.")
+    else:
+        print("[check-env] RESULT: FAIL -- round-trip mismatch; fw_env.config is WRONG. Do NOT flash via telnet.")
 
 def push_to_file(cam, ip, port, localpath, remotefile):
     cam.run("printf 'exec cat > %s\\n' > /tmp/w.sh"%remotefile)
@@ -313,6 +336,7 @@ def main():
     ap.add_argument("--ncat",default=NCAT_DEFAULT)
     ap.add_argument("--execute",action="store_true",help="actually flash (needs --force-unverified too)")
     ap.add_argument("--force-unverified",action="store_true",help="acknowledge the V200 build is unproven on HW")
+    ap.add_argument("--check-env",action="store_true",help="NON-FLASH: read the live U-Boot env + write round-trip to confirm fw_env.config, then exit (needs --openipc-dir)")
     a=ap.parse_args(); NCAT=a.ncat
     if not os.path.exists(NCAT): sys.exit("ncat not found at %s (pass --ncat)"%NCAT)
     live = a.execute
@@ -327,6 +351,9 @@ def main():
     if not pwd: sys.exit("no password")
     cam=Cam(a.ip,pwd); cam.login(); print("[login] OK")
     recon(cam)
+    if a.check_env:
+        if not a.openipc_dir: sys.exit("--check-env needs --openipc-dir (for fw_printenv + libc.so)")
+        check_env(cam, a.ip, a.openipc_dir); cam.close(); return
     mac=read_vendor_mac(cam); print("[mac] vendor MAC: %s"%(mac or "(placeholder/none -> OpenIPC will make a stable 02:)"))
     orig=backup(cam,a.ip,a.backup_dir)
     if mac:
