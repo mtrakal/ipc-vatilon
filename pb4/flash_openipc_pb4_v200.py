@@ -236,9 +236,25 @@ def check_env(cam, ip, openipc_dir):
     print("-"*70); print(env.strip()); print("-"*70)
     print("[check-env] live bootargs = %s"%fw_getvar(env,"bootargs"))
     print("[check-env] live bootcmd  = %s"%fw_getvar(env,"bootcmd"))
-    print("[check-env] RESULT: env READS cleanly at 0x4F000 (location confirmed). Linux fw_setenv")
-    print("[check-env] CANNOT write it (sub-erase-block offset) -> set bootargs/bootcmd from U-Boot")
-    print("[check-env] with setenv/saveenv (see the printed UART/TFTP recipe). This is expected.")
+    print("[check-env] READ OK at 0x4F000.")
+    # WRITE test with OUR fw_setenv (as on PB1). A throwaway var; if the MTD refuses the 4 KiB
+    # sub-block erase it returns -EINVAL and fw_setenv aborts WITHOUT erasing (no corruption).
+    # Run a DRY RUN first so a full verified backup exists as insurance before this.
+    print("[check-env] WRITE test (throwaway var via our fw_setenv; a misaligned erase is rejected")
+    print("[check-env]   by the MTD with no write -> safe) ...")
+    wr = cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck HELLO4F000 2>&1").strip()
+    if wr: print("[check-env]   fw_setenv output: %s"%wr)
+    v = fw_getvar(fw_printenv(cam),"oipc_envcheck")
+    print("[check-env]   read back oipc_envcheck = %r"%v)
+    if v=="HELLO4F000":
+        cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config oipc_envcheck 2>&1")   # delete it
+        gone = fw_getvar(fw_printenv(cam),"oipc_envcheck") is None
+        print("[check-env]   removed test var: %s"%gone)
+        print("[check-env] RESULT: WRITE WORKS -- Linux fw_setenv can set the env at 0x4F000.")
+        print("[check-env]   => telnet --execute IS viable on this unit (tell the maintainer to re-enable it).")
+    else:
+        print("[check-env] RESULT: WRITE did NOT persist -- fw_setenv cannot erase the 4 KiB sub-block env.")
+        print("[check-env]   => set the env from U-Boot (setenv/saveenv); the V200 flash stays UART-only.")
 
 def push_to_file(cam, ip, port, localpath, remotefile):
     cam.run("printf 'exec cat > %s\\n' > /tmp/w.sh"%remotefile)
@@ -344,14 +360,14 @@ def main():
     if not os.path.exists(NCAT): sys.exit("ncat not found at %s (pass --ncat)"%NCAT)
     live = a.execute
     if live:
-        sys.exit("REFUSING telnet --execute on the V200. The vendor U-Boot env is a 4 KiB block at\n"
-                 "0x4F000, inside a 64 KiB erase block and NOT aligned to it, so Linux fw_setenv cannot\n"
-                 "write it (verified live: 'Environment does not start on (erase) block boundary'). The\n"
-                 "env-set step would fail and the script would roll back -- telnet cannot complete the\n"
-                 "migration on V200. Flash from U-Boot over UART instead:\n"
+        sys.exit("REFUSING telnet --execute until the env WRITE is confirmed on this unit.\n"
+                 "The vendor env is a 4 KiB block at 0x4F000, inside a 64 KiB erase block. Whether Linux\n"
+                 "fw_setenv can write it depends on the MTD erase granularity, so TEST it first:\n"
                  "  1) run the DRY RUN (no --execute) -> verified backup + the printed UART/TFTP recipe,\n"
-                 "  2) confirm the env location with --check-env,\n"
-                 "  3) follow the UART recipe (its setenv/saveenv writes the 4 KiB env correctly).")
+                 "  2) run --check-env: it does a live READ and a WRITE round-trip with our fw_setenv.\n"
+                 "If --check-env reports 'WRITE WORKS', telnet --execute is viable -- remove this guard\n"
+                 "(delete the `if live:` block). If it reports write did NOT persist, flash from U-Boot\n"
+                 "over UART using the printed recipe (its setenv/saveenv writes the 4 KiB env correctly).")
     print("#"*74)
     print("# PB4 / FH8856 V200 -> OpenIPC    %s"%("LIVE FLASH (--execute)" if live else "DRY RUN (no writes)"))
     print("#"*74)
@@ -399,4 +415,11 @@ def main():
     print("OpenIPC uses DHCP; with ethaddr kept it should take the same IP. Login root/12345 -- change it.")
     cam.close()
 
-if __name__=="__main__": main()
+if __name__=="__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\ninterrupted.")
+    except (RuntimeError, OSError) as e:
+        # clean one-line error instead of a Python traceback
+        sys.exit("\nERROR: %s"%str(e).replace("\n","\n       "))
