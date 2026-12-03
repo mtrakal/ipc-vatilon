@@ -44,18 +44,33 @@ TOTAL = 0x800000
 VEND = [("mtd0",0x000000,0x50000),("mtd1",0x050000,0x280000),("mtd2",0x2D0000,0x440000),
         ("mtd3",0x710000,0x90000),("mtd4",0x7A0000,0x50000),("mtd5",0x7F0000,0x10000)]
 BOOT_LEN  = 0x40000
-ENV_OFF, ENV_SIZE = 0x40000, 0x10000
-# OpenIPC NOR-lite logical layout -- identical across the Fullhan family and
-# 64 KiB-aligned, so it is valid on the V200's 64 KiB erase block.
+# VENDOR U-Boot env location -- VERIFIED from the stock dump, NOT the PB1/V100 value.
+# The real saved env is a 4 KiB block at 0x4F000 (last 4 KiB of the uboot mtd0), CRC32-LE
+# header valid (stored == crc32(data)); it holds the active bootcmd=bootupdate/bootargs.
+# (0x40000 is only U-Boot's compiled-in *default* env, not the saved one -- writing env
+# there would corrupt U-Boot code and erase the real env at 0x4F000 -> brick.) The whole
+# mtd0 (0x0..0x50000) is kept from the vendor backup; fw_setenv then rewrites this env.
+ENV_OFF, ENV_SIZE = 0x4F000, 0x1000
+# OpenIPC NOR-lite logical layout -- 64 KiB-aligned, valid on the V200's 64 KiB erase.
 KERN_OFF, KERN_MAX = 0x50000, 0x200000
 ROOT_OFF, ROOT_MAX = 0x250000, 0x500000
 RDATA_OFF = 0x750000
-# fw_env.config: env @0x40000, size 0x10000, FLASH SECTOR 0x10000 (64 KiB on V200,
-# vs 0x1000 on the V100 -- getting this wrong corrupts the env on erase).
-FW_ENV_CONFIG = "/dev/mtd0 0x40000 0x10000 0x10000\n"
-BOOTARGS = ("mem=29M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 "
+# fw_env.config: env @0x4F000, env size 0x1000 (4 KiB), FLASH SECTOR 0x10000 (64 KiB).
+# fw_utils read-modify-writes the whole 64 KiB sector (0x40000..0x50000), preserving the
+# rest of it. Getting the offset/size wrong corrupts the env -> non-booting camera.
+FW_ENV_CONFIG = "/dev/mtd0 0x4F000 0x1000 0x10000\n"
+# bootargs vs the V100/PB1 script, TWO V200-specific changes:
+#  * mtdparts device name is `spi0.0` (NOT `spi_flash`): the V200 kernel (4.9.129,
+#    CONFIG_SPI_FH + M25P80) registers the NOR as `spi0.0` -- confirmed on the stock
+#    V200 /proc/cmdline. With the wrong name mtdparts is not applied and root= fails.
+#    VERIFY on the first bench unit: OpenIPC `cat /proc/mtd` must show `spi0.0`.
+#  * mem=36M (V100 used 29M): matches the stock V200 split and the proven RAM test.
+#    V200 load_fullhan derives the media pool from mem= (base 0xA00+mem<<20, pool
+#    min(DDR-mem, 64M)); mem=36M -> pool 0xA2400000,64M. (29M also yields a 64M pool
+#    but leaves Linux less RAM, and majestic is memory-tight.)
+BOOTARGS = ("mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 "
             "rootfstype=squashfs init=/init "
-            "mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)")
+            "mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)")
 BOOT_SLEEP = 3   # UART recovery pause (Ctrl-C aborts U-Boot `sleep` -> U-Boot> prompt). 0 disables.
 BOOTCMD = (("sleep %d; " % BOOT_SLEEP if BOOT_SLEEP > 0 else "")
            + "sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000")

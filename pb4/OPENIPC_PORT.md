@@ -195,12 +195,13 @@ MAC up before flashing.
    section):** majestic auto-detects `gc4653_i2c` at 2560×1440@25 with the full ISP/VPU/encoder and
    RTSP on :554. A flashed kernel+rootfs boot from flash is still worth a smoke test, but the
    userland/pipeline is proven.
-4. **mtdparts** for OpenIPC honoring the 64 KiB erase block and this geometry (appfs 4352K / custom
-   576K).
+4. ~~mtdparts for OpenIPC~~ — **resolved**: `spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)`, 64 KiB-aligned. Device name is **`spi0.0`** (the V200 kernel's SPI-NOR name, confirmed from the stock `/proc/cmdline`), **not** `spi_flash` as on the V100.
 5. **Day/night SADC channel** identification (above) for the OpenIPC night-mode config.
-6. **U-Boot recovery**: on the V100 PB1 no key stops autoboot and only a `sleep N;` prefix in
-   `bootcmd` lets Ctrl-C break in — **verify whether this holds on the V200 U-Boot** before relying
-   on it as the brick-recovery path.
+6. ~~U-Boot recovery~~ — **verified from the dump**: V200 U-Boot is **2010.06**; it has `sleep`
+   (so the `sleep 3;` bootcmd prefix + Ctrl-C works over UART) AND prints *"Hit any key to stop
+   autoboot"* (a key during bootdelay also drops to the prompt). The **saved env is a 4 KiB block
+   at flash 0x4F000** (CRC32-valid), not 0x40000 — the migration script uses
+   `fw_env.config = /dev/mtd0 0x4F000 0x1000 0x10000`. Still bench-confirm the actual flashed boot.
 
 Full flash dumps and per-partition images are in this folder (`mtd/`, `mtd_version/`). Matches the
 PB4 / FH8856V200 report in **OpenIPC/firmware#1610**.
