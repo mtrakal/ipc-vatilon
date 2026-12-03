@@ -1,0 +1,52 @@
+Sample output of tools/pb4_ram_test.py Phase B on a live stock PB4 (FH8856 V200, <camera-ip>),
+OpenIPC `latest` build (majestic master+c344e17, 2026-12-01). NOTHING was written to flash; the
+camera was rebooted back to clean stock at the end. Trimmed to the interesting lines.
+
+==================== PHASE B (PB1-proven quiesce) ====================
+[*] uploaded busybox (789128/789128)
+--- probe /etc + place gc4653 sensor ---
+ETC_RW
+hex -> /etc/sensors
+sensor lib copied
+ca-cert -> /etc/ssl/certs
+--- quiesce: upgrade.flag + watchdog feeder + SIGTERM ipcam ---
+feeder_started
+[*] SIGTERM /tmp/ipcam (graceful, feeder grabs the wd fd on release) ...
+[quiesce] WAITED=2s ipcam_gone=yes
+[quiesce] watchdog now held by: 898=ld-musl-arm.so.     <-- busybox watchdog applet took over (ioctl)
+MemFree:           10128 kB
+--- launching OpenIPC majestic -s ---
+majestic_pid=1166
+
+13:52:20 INFO  [main] Majestic Lite for Fullhan (fh8852v200), version master+c344e17, built 2026-12-01 17:38
+13:52:20 INFO  [main] No /etc/majestic.yaml yet: running on built-in defaults until a setting is saved
+13:52:20 ERROR [watchdog] watchdog_start: Watchdog device open failed Resource busy   <-- expected: our feeder holds it
+13:52:20 DEBUG [sensor_lookup] sensor_hint: Autodetected sensor as 'gc4653_i2c'
+13:52:20 INFO  [sdk] start_sdk: Using gc4653_i2c sensor
+13:52:20 DEBUG [sdk] start_sdk: 2560 1440 25  maxw 2560
+13:52:20 INFO  [puts] [dsp] version: V1.1.0.P10(g688cc73), build: 2021-11-17
+13:52:20 INFO  [puts] isp version:      V1.1.0.P12(g6dc09ce)
+13:52:20 INFO  [puts] ispcore version:  V1.1.0.P12(g6dc09ce)
+13:52:20 DEBUG [sdk] try_to_load: trying to load /usr/lib/sensors/libgc4653_mipi.so
+13:52:20 DEBUG [log] ADV_ISP version:   V1.1.0.P12(g51736cf), build: 2021-11-25
+13:52:20 INFO  [puts] mipi version:     V1.1.0(gfb40983)
+13:52:20 DEBUG [sdk] fh_ae_apply: AE: exposure 1..24000 us, sensor gain 64..16352, ISP gain 64..256
+13:52:21 INFO  [sdk] sdk_apply_image_orientation: picture upright
+13:52:21 DEBUG [sdk] encode_thread: Encoder: first frame, pts 220669324 us    <-- encoder producing frames
+13:52:21 INFO  [rtsp] rtsp_init: RTSP server started on port 554
+13:52:21 INFO  [rtc] start_rtc: WebRTC fingerprint sha-256 <redacted>
+13:52:21 INFO  [discovery] onvif discovery sent Hello via eth0 as <camera-ip>
+13:52:21 INFO  [mdns] announced openipc.local. and IPCam.local. as <camera-ip> on eth0
+13:52:34 VERBOSE [client] RTSP DESCRIBE rtsp://<camera-ip>:554/stream1 from <client-ip>   <-- a client fetched the stream
+
+# netstat -ltn | grep :554
+tcp  0  0 0.0.0.0:554   0.0.0.0:*   LISTEN
+tcp  0  0 :::554        :::*        LISTEN
+
+# ls /proc/driver
+bgm  chip  clock  enc  fh_perf  isp  jpeg  media_process  mipi  pinctrl  pwm  sadc  trace  vmm  vpu  xbus
+
+[*] stopping majestic + rebooting to restore clean stock ... Done.
+
+Non-fatal (test-only) warnings: HTTP :80 bind failed (stock thttpd still held it; only ipcam was
+stopped), no /var/www (web UI not uploaded), HTTPS :443 skipped (no cert/key). Sensor + RTSP ran.

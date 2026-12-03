@@ -24,7 +24,49 @@ proprietary media drivers, the GC4653 sensor lib) are already in the tree. What 
 | Load script | `.../files/script/load_fullhan` | template for our `load_driver.sh` |
 
 So the SoC family, kernel, drivers, ARC firmware and sensor are **covered**. The port = fill in
-the board specifics below and confirm it boots.
+the board specifics below. The **camera pipeline itself is already verified on live hardware** (next
+section); what a flashed install still needs is the boot path and the GPIO lamp map.
+
+## ✅ VERIFIED on live hardware — the OpenIPC userland runs this camera (RAM test, no flash)
+
+The `latest` OpenIPC build (`openipc.fh8856v200-nor-lite`, majestic `master+c344e17`, 2026-12-01)
+was run on a **live stock PB4 without touching flash**: the OpenIPC rootfs's `majestic` + its full
+musl library closure + the busybox `watchdog` applet were pushed to `/tmp` over telnet, the stock
+`ipcam` was quiesced (SIGTERM + `touch /tmp/upgrade.flag` so vendor `run.sh` exits instead of
+rebooting; the busybox `watchdog` applet took over `/dev/watchdog` via ioctl keepalive), and
+`majestic -s` was launched from RAM against the already-loaded stock drivers. Observed live:
+
+- **majestic runs** on the SoC (musl loader + all 27 vendor/3rd-party libs load): `Majestic Lite
+  for Fullhan (fh8852v200)`.
+- **Sensor auto-detected over I2C**: `Autodetected sensor as 'gc4653_i2c'` → `Using gc4653_i2c
+  sensor`, native **2560×1440 @ 25 fps** (no `majestic.yaml` — built-in defaults + probe).
+- **Full media stack up**: `dsp V1.1.0.P10`, `isp/ispcore/ADV_ISP V1.1.0.P12`, `mipi V1.1.0`; AE
+  tuning applied from the `gc4653_mipi_*attr.hex` files.
+- **Encoder produced frames** (`Encoder: first frame, pts …`).
+- **RTSP up on :554** (`rtsp://<ip>:554/stream1`, a client `DESCRIBE` was served); WebRTC/DTLS,
+  ONVIF discovery and mDNS (`openipc.local`) all initialised.
+
+Binary evidence behind it (OpenIPC `latest` build vs this camera's stock dump):
+
+- Kernel **vermagic identical**: `4.9.129 mod_unload ARMv6 p2v8` (stock and OpenIPC).
+- Fullhan drivers: **same sizes to the byte**; `xbus_rpc.ko` + `vmm.ko` byte-identical, the rest
+  differ only in metadata → same code, same ABI.
+- ARC co-processor firmware `rtthread_arc_FH885xV200.bin`: **byte-identical** (md5 `66798f5abd62`).
+
+**Conclusion:** the OpenIPC V200 userland (drivers, ARC firmware, ISP/VPU/encoder, GC4653, RTSP) is
+**proven to work on this hardware**. A flashed install still needs only the **boot path** (mtdparts /
+bootargs / U-Boot) and the **GPIO lamp map** — not the camera pipeline.
+
+Install notes learned from the RAM test: majestic needs `/etc/ssl/certs/ca-certificates.crt` (SSL
+init is fatal without it) and the `gc4653_mipi_*attr.hex` under `/etc/sensors/`; both ship in the
+OpenIPC rootfs, so a normal flashed install has them. The test method was a non-destructive
+telnet + reverse-`inetd` push of the rootfs's binaries into tmpfs (loop-mount is unavailable — the
+stock kernel has no `CONFIG_BLK_DEV_LOOP`).
+
+Scripts + a real run are committed: [`tools/pb4_ram_test.py`](../tools/pb4_ram_test.py) (the RAM
+test), [`tools/build_bundle.py`](../tools/build_bundle.py) (builds the flat musl closure), and the
+captured majestic bring-up log in
+[`tools/pb4_ram_test.sample-output.txt`](../tools/pb4_ram_test.sample-output.txt).
 
 ## SoC / platform
 
@@ -149,7 +191,10 @@ MAC up before flashing.
    toggling pins on a live/stock unit — **only pin 13 (reset) is certain; every other row in the
    GPIO table is an unverified guess and the real lamp pins may not even be in the exported-pin
    list** (this exact inference was wrong on PB1). Do not build a board profile from the table above.
-3. **Verify** the `fh8856v200_lite` build boots this unit and brings up the GC4653 over MIPI.
+3. ~~Verify the build brings up the GC4653~~ — **DONE on live HW (RAM test, see the VERIFIED
+   section):** majestic auto-detects `gc4653_i2c` at 2560×1440@25 with the full ISP/VPU/encoder and
+   RTSP on :554. A flashed kernel+rootfs boot from flash is still worth a smoke test, but the
+   userland/pipeline is proven.
 4. **mtdparts** for OpenIPC honoring the 64 KiB erase block and this geometry (appfs 4352K / custom
    576K).
 5. **Day/night SADC channel** identification (above) for the OpenIPC night-mode config.
@@ -165,8 +210,9 @@ PB4 / FH8856V200 report in **OpenIPC/firmware#1610**.
 A migrator adapted from the proven PB1 (V100) one, with the V200 specifics baked in
 (partition table, **64 KiB** `fw_env.config` sector, `uImage.fh8856v200` / `rootfs.squashfs.fh8856v200`,
 `sleep 3` UART recovery, MAC preservation). **It is DRY-RUN by default** and a live flash needs
-both `--execute` and `--force-unverified`, because the OpenIPC V200 build has not yet been proven
-on hardware and the live-flash mechanics are V100-tuned → real brick risk.
+both `--execute` and `--force-unverified`: the OpenIPC V200 **userland is now proven on hardware**
+(RAM test), but the **boot path is unverified** and the live-flash mechanics are V100-tuned → still a
+real brick risk. Keep the dry-run default and have UART recovery ready.
 
 Get the image (OpenIPC/firmware release `latest`):
 `openipc.fh8856v200-nor-lite.tgz` → extract `uImage.fh8856v200` + `rootfs.squashfs.fh8856v200`;
