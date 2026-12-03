@@ -97,27 +97,38 @@ vmm`. **`motor.ko` ships in `driver/` but is NOT loaded** on these units → thi
 
 ## GPIO map
 
+> ⚠️ **Only GPIO13 (sensor reset) is verified. The rest of this map is UNVERIFIED — do not wire a
+> board profile from it.** The function guesses below are inferred from the exported-pin snapshot
+> and from the V100 PB1. That exact method already proved wrong on PB1: PB1's real lamp pins turned
+> out to be **GPIO7 and GPIO11**, and *neither appeared in PB1's exported-pin list* — the snapshot
+> did not contain the actual lamp pins at all. So assume the same here: **PB4's real IR/white lamp
+> pins may not be in the list below**, and PB1's 7/11 do **not** necessarily carry over to V200.
+> These must be bench-mapped (toggle each GPIO on a live/stock unit, watch the IR-cut click and the
+> IR/white LEDs) before use.
+
 Exported by the stock app (`/sys/class/gpio`): **GPIO0, GPIO1, GPIO2, GPIO3, GPIO13, GPIO26,
-GPIO39, GPIO40** across two banks (`gpiochip0`, `gpiochip32`).
+GPIO39, GPIO40** across two banks (`gpiochip0`, `gpiochip32`). Export ≠ function — see the warning.
 
-| GPIO | Function | Confidence |
+| GPIO | Guess | Confidence |
 | --- | --- | --- |
-| 13 | **sensor reset** | confirmed (`load_driver.sh set_gpio 13`) |
-| 0, 1 | IR-cut filter (H-bridge pair) | likely — same as V100 PB1 |
-| 2, 3 | day/night sense / IR-cut feedback | likely — same as V100 PB1 |
-| 26, 39, 40 | IR-LED / white-LED / status-LED | **needs confirmation** (on V100 the IR illuminator is GPIO7 and the white lamp GPIO11, both active-HIGH, bench-confirmed; V200 pin numbers differ) |
+| 13 | **sensor reset** | **confirmed** (`load_driver.sh set_gpio 13`) — the only reliable row |
+| 0, 1 | IR-cut filter (H-bridge pair) | guess only — PB1 used 0/1 for IR-cut, unverified on V200 |
+| 2, 3 | *(unknown)* | **retracted** — PB1's "2/3 = day/night sense" did **not** hold (PB1 has no photocell); treat 2/3 as unknown here |
+| 26, 39, 40 | *(unknown — possibly LEDs/status)* | **unverified guess** — likely the wrong set entirely (see warning); the real IR illuminator / white-lamp pins are not identified |
 
-The exact pin→function for 26/39/40 is hard-coded in the vendor `ipcam` binary (not in any config
-file). `ipcam.conf` hints: `lamp_type=2`, `led_enable=0`, `led_brightness=40`,
-`day_night_switch_type=1`, `audio_enable=1`. **Confirm by toggling each pin on a bench unit over
-UART** (watch the IR-cut click and the IR/white LEDs).
+The exact pin→function is hard-coded in the vendor `ipcam` binary (not in any config file).
+`ipcam.conf` hints: `lamp_type=2`, `led_enable=0`, `led_brightness=40`, `day_night_switch_type=1`,
+`audio_enable=1`. **Bench-map before relying on any pin above 13.**
 
 ## Day / night
 
 `day_night_switch_type=1` and the **SAR-ADC is active** (`/proc/driver/sadc`, 8 channels, e.g.
-`1800 1501 1013 745 10 10 928 3`). Unlike the V100 PB1 (image-based, SADC powered down), this V200
-likely has an **analog photoresistor on a SADC channel**. Identify the responsive channel by
-covering the sensor and re-reading `/proc/driver/sadc`.
+`1800 1501 1013 745 10 10 928 3`). This is a **real difference from PB1** (where SADC was powered
+down and day/night was image-based) — so **do not copy PB1's image-based night config here.** The
+active SADC *suggests* an analog photoresistor on one channel, but which channel (or whether it is
+wired to light at all) is **unverified**. Identify the responsive channel by covering the sensor and
+re-reading `/proc/driver/sadc` before configuring night mode; until then, treat day/night as
+undetermined (fall back to image-based only if the cover test finds no responsive channel).
 
 ## Sensor
 
@@ -134,8 +145,10 @@ MAC up before flashing.
 ## Open items for openipc-ai
 
 1. **UART boot capture** (power-on → prompt) + board photo to locate the UART pads.
-2. **Confirm the GPIO functions** for 0/1/2/3/26/39/40 on a bench unit (IR-cut, IR-LED, white LED,
-   status LED) — only pin 13 (reset) is certain.
+2. **Bench-map the GPIO functions** (IR-cut coils, IR illuminator, white lamp, status LED) by
+   toggling pins on a live/stock unit — **only pin 13 (reset) is certain; every other row in the
+   GPIO table is an unverified guess and the real lamp pins may not even be in the exported-pin
+   list** (this exact inference was wrong on PB1). Do not build a board profile from the table above.
 3. **Verify** the `fh8856v200_lite` build boots this unit and brings up the GC4653 over MIPI.
 4. **mtdparts** for OpenIPC honoring the 64 KiB erase block and this geometry (appfs 4352K / custom
    576K).
