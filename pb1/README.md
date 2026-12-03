@@ -1,8 +1,530 @@
-# Vatilon PB1 (Asecam)
+# Vatilon PB1 (Asecam) — IF56N / FH8856 V100 / GC4653
 
 https://www.vatilon.com/productinfo/1634907.html
 
 https://www.aliexpress.com/item/1005006826206612.html
+
+Stock access: `telnet <ip> 2360` → `root` / `ipc@hs66` (the password depends on the firmware version, see
+OpenIPC/firmware#1610 and the OpenIPC wiki `install-fullhan.md`).
+
+## What is in this folder
+
+| File | What it is |
+| --- | --- |
+| [`OPENIPC_PORT.md`](OPENIPC_PORT.md) | Board facts for OpenIPC: partitions, GPIO, day/night, majestic notes, MAC, **network flashing via the vendor U-Boot `bootupdate`** |
+| [`flash_openipc_pb1.py`](flash_openipc_pb1.py) | **Network (UART-free) migration stock → OpenIPC**, run from a PC. Dry run by default; `--execute` flashes, verifies by read-back before the reboot, and can roll back |
+| [`fw_setenv_livetest.py`](fw_setenv_livetest.py) | Live test that the OpenIPC `fw_setenv` can write the vendor U-Boot env (scratch variable only) |
+| [`retrofit_bootcmd.sh`](retrofit_bootcmd.sh) | For a camera **already on OpenIPC**: makes `bootcmd` start with `bootupdate; sleep 3;` (network + UART recovery) and checks the factory product info |
+| [`daynight_probe.sh`](daynight_probe.sh) | Read-only probe of GPIO/ADC sense lines (run lens covered / uncovered and compare) |
+| [`MAC.md`](MAC.md) | Where the MAC lives and how to keep it (same DHCP IP) across the flash |
+| [`../tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) | PC side of the vendor U-Boot network flasher (`bootupdate`, UDP 10088) |
+| `mtd_complete/`, `fillesystem/`, `PB1-1.8.89-20220801.zip`, `PB1-V2+SPEC.pdf` | Stock flash dump (2024), extracted filesystems, vendor update package, spec sheet |
+
+Camera-specific backups (full flash dumps, env/partition backups) are **not** published: they
+contain each camera's own configuration and factory data.
+
+## Quick start (stock PB1 → OpenIPC, no UART)
+
+1. Get `openipc.fh8856v100-nor-lite.tgz` (OpenIPC/firmware release `latest`). Into one folder
+   (`--openipc-dir`), put `uImage.fh8856v100` and `rootfs.squashfs.fh8856v100`, plus `flashcp`,
+   `fw_printenv` and `libc.so` (the musl loader) from that rootfs. Install `ncat` (Nmap) on the PC.
+2. Dry run (writes nothing; makes a verified 8 MB backup and stages the image):
+   ```powershell
+   py -3 pb1\flash_openipc_pb1.py --ip <camera-ip> --openipc-dir <dir> --backup-dir <backup-dir>
+   ```
+3. Live flash: add `--execute` (interactive) or `--execute --auto`. **Keep the backup**: it is the
+   only copy of the camera's factory block, MAC included.
+
+The script keeps the vendor U-Boot and writes
+`bootcmd=bootupdate; sleep 3; sf probe 0; …`:
+- `bootupdate` gives UART-free recovery through `tools/fh_bootupdate.py`;
+- `sleep 3` lets Ctrl-C over UART reach the `U-Boot>` prompt.
+
+It uses `mtdparts=…,640k(rootfs_data),64k(factory)` so the factory product info that `bootupdate`
+needs survives, and it keeps the camera's MAC.
+
+---
+
+# Install worklog (first network flash of a PB1, 2026-11 / 2026-12)
+
+The history of how the UART-free path was found, reviewed and proven on one PB1. The numbers and
+fixes below are why the script looks the way it does.
+
+### 1. Device identification (verified live)
+
+| Item | Value | Source |
+|---|---|---|
+| Product | **IF56N** | `/usr/app/product` (`ota_url=/fh8856/IF56N/IF56N.bin`) |
+| Board | **Vatilon / Asecam PB1** | matches the stock dump in `mtd_complete/` |
+| SoC | **FH8852** silicon, **ARM1176 / ARMv6KZ** + VFPv2 | `/proc/cpuinfo` (CPU part 0xb76) |
+| Kernel | **Linux 3.0.8** (gcc 5.5.0, 2022-07-26) | `/proc/version` |
+| Sensor | **GC4653** (mipi) | `/usr/app/sensor/gc4653_mipi_*.hex` |
+| Flash | **8 MB SPI NOR**, 6 partitions | `/proc/mtd` |
+| Vendor modules | vmm, isp, enc, hevc, jpeg, vpu, media_process, rtvbus, vbus_ac, bgm | `lsmod` |
+
+**Match vs the reference PB1 dump (`mtd_complete/`): mtd0/mtd1/mtd2 BYTE-IDENTICAL** → same firmware.
+Matches the OpenIPC target **"install-fullhan / PB1 / FH8856 V100 / GC4653 / 8 MB NOR"** (same kernel 3.0.8).
+
+> Note: `Hardware: FH8852` is the actual silicon (ARMv6KZ = ARM1176), marketed as fh8856/IF56N.
+> It is NOT the FH8852**V201** from pavliha's repo (that is Cortex-A7 / ARMv7 — a different, newer chip).
+
+### 2. Flash layout (`/proc/mtd`, erasesize 0x1000)
+
+| mtd | offset | size | name | note |
+|---|---|---|---|---|
+| mtd0 | 0x000000 | 320K (0x50000) | uboot | U-Boot + **env at 0x40000** |
+| mtd1 | 0x050000 | 2560K (0x280000) | kernel | uImage |
+| mtd2 | 0x2D0000 | 4096K (0x400000) | appfs | squashfs ro → `/usr/app` (`root=/dev/mtdblock2`) |
+| mtd3 | 0x6D0000 | 832K (0xD0000) | custom | jffs2 rw → `/tmp/etc/custom` |
+| mtd4 | 0x7A0000 | 320K (0x50000) | config | jffs2 rw → `/tmp/etc/config` |
+| mtd5 | 0x7F0000 | 64K (0x10000) | data | |
+
+**Active U-Boot env (read from mtd0):**
+- `bootargs=mem=36M console=ttyS0,115200 root=/dev/mtdblock2 rootfstype=squashfs mtdparts=spi_flash:320K(uboot),2560K(kernel),4096K(appfs),832K(custom),320K(config),64K(data)`
+- `bootcmd=bootupdate;sf probe 0;sf read 0xa1000000 0x50000 0x280000;bootm 0xa1000000`
+- `ipaddr=10.81.81.81  serverip=10.81.0.1  bootdelay=1  baudrate=115200  ethaddr=10:20:30:40:50:60`
+
+**U-Boot env block — exactly determined (CRC verified on the backup):**
+- device `/dev/mtd0`, **offset `0x40000`**, **size `0x10000` (64K)**, **non-redundant** (1 copy, no flags byte)
+- header = 4B CRC32 (little-endian, zlib) at 0x40000, data from 0x40004; stored CRC `0xF6BC0C1C` = match for size 0x10000
+- → `fw_env.config`:  `/dev/mtd0  0x40000  0x10000  0x1000`
+
+### 3. Flash backup (read-only, verified) — kept privately (camera-specific)
+
+Method: `busybox inetd` on the camera (port 29000) → `ncat` pull to the PC. Only reads `/dev/mtd*`, **nothing was written to flash**; `/tmp/d.sh`, `/tmp/i.conf` and inetd were **cleaned up** after the pull.
+
+Integrity: **2 independent 8 MB dumps = byte-identical** (same SHA-256). Partitions sliced locally, verified against the manifest.
+
+| File | SHA-256 |
+|---|---|
+| `flash_8M.bin` (8,388,608 B) | `048b9fe4fbb2df17e4f5af584be7cf51f5ff8bf50cb00cca5e1c46542cd30b69` |
+| `mtd0_uboot.bin` | `54c805ca685edd6810cae5497454345bf2a9aff40fb59b6aa3e75155a3bd9fe0` |
+| `mtd1_kernel.bin` | `98748ff07cf46cd3b288ebf0ee7ab86f3c143dfdb62aef3b69b7628ef76539db` |
+| `mtd2_appfs.bin` | `e318df1b3dfec8e19c1160ee4d56fd5acd6e9de6961bbca1293fbc6fbfc14cf4` |
+| `mtd3_custom.bin` | `8b3e5a2fc6416b10c5e44359c184fa65fd411929661a514d2cc316e56fbb7e6f` |
+| `mtd4_config.bin` | `91e4536bc1c34ad3a536e416f144951b3f707db19316025d4bc8abb106a4653b` |
+| `mtd5_data.bin` | `8a710a04cfae1175827efdbb53560708faa36d3a04d99cc4b85a45a3db7130a5` |
+
+### 4. OpenIPC firmware — downloaded, verified (`--openipc-dir`)
+
+Source: **GitHub OpenIPC/firmware, release `latest`**
+`https://github.com/OpenIPC/firmware/releases/download/latest/openipc.fh8856v100-nor-lite.tgz`
+(+ `u-boot-fh8856v100-nor.bin`). NOR "lite" variant only.
+
+| File | size | MD5 (verified against .md5sum in the tgz) | vs partition |
+|---|---|---|---|
+| `uImage.fh8856v100` | 1,750,744 B (1.67 MB) | `f9e297f02319ebaaf171612bfd825557` | OK ≤ 2560K kernel |
+| `rootfs.squashfs.fh8856v100` | 4,636,672 B (4.42 MB) | `f16ecb5f992bb45b29c02217d7595525` | > 4096K vendor appfs |
+| `u-boot-fh8856v100-nor.bin` | 244,480 B | — | (U-Boot replacement, optional) |
+
+**Consequence:** the OpenIPC rootfs (4.42 MB) does not fit in the vendor appfs (4 MB) → the vendor layout cannot be kept → **`mtdparts` + `root=` in the U-Boot env must change**. OpenIPC expects: `root=/dev/mtdblock3`, `mtdparts=…256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)`, rootfs at 0x250000.
+
+### 5. Bypassing UART via an uploaded fw_setenv — CONFIRMED working
+
+The OpenIPC rootfs (`rootfs.squashfs.fh8856v100`) contains in `/usr/sbin/`:
+- **`fw_setenv` → symlink to `fw_printenv`** (one binary, 30,428 B, behaviour per argv[0])
+- plus: `flashcp`, `flash_eraseall`, `flash_unlock`, `nandwrite`, `nanddump`
+
+Properties of `fw_printenv`/`fw_setenv`:
+- **Tag_CPU_arch: v6KZ** (ARM1176JZF) = **exactly this camera's CPU** → will run
+- NEEDED: only `libc.so` (musl); interpreter `/lib/ld-musl-arm.so.1` (→ `libc.so`, 620,240 B)
+- musl is self-contained → it can run even on the vendor rootfs (different libc) via an **explicit loader**:
+  `/tmp/libc.so /tmp/fw_printenv -c /tmp/fw_env.config`
+
+**Recipe (read-only check + live change), during the flash session:**
+1. Upload to `/tmp`: `fw_printenv` (= fw_setenv), `libc.so` (musl loader), `fw_env.config` (`/dev/mtd0 0x40000 0x10000 0x1000`); `mkdir -p /var/lock`.
+2. **Read-only test:** `/tmp/libc.so /tmp/fw_printenv -c /tmp/fw_env.config` → prints the current bootargs/bootcmd (confirms the right offset + that the binary runs). Writes nothing.
+3. **Live change (flash time):** `/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config bootargs '…OpenIPC…'` etc.
+
+#### VERIFIED LIVE on 10.0.1.49 (2026-11-28) — read-only, no writes
+
+- Upload to the camera done via **`inetd` receive + `ncat --send-only` from the PC** (the PC initiates the connection; bypasses the blocked inbound UDP/firewall — the TFTP server on the PC never received the RRQ). Uploaded: `libc.so` (620,240 B), `fw_printenv` (30,428 B), `fw_env.config` — sizes on the camera match.
+- Ran: `/tmp/libc.so /tmp/fw_printenv -c /tmp/fw_env.config` (after `mkdir -p /var/lock`).
+- **Result: the binary runs on the vendor system and correctly read the whole U-Boot env from flash** — matching the backup (bootargs, bootcmd, product=IF56N, ethaddr) + additionally `phymode=RMII`, `stdin/out/err=serial`, `ethact=FH EMAC`.
+- → **Our `fw_env.config` is correct and `fw_setenv` would write the env too. The UART-free bypass is proven.**
+- Cleanup: `/tmp` files removed, `inetd` stopped, **nothing was written to flash**.
+
+> **Binary-free alternative:** we can build the env block offline (we know offset/size/CRC) and write it with `flash_erase` (already on the camera) + `dd`. But fw_setenv is more convenient (incremental, computes the CRC).
+
+**The only remaining persistent risk:** without a serial console there is no recovery if the new env/kernel/rootfs doesn't come up → **first unit on a sacrificial camera**, change env+kernel+rootfs in one session (env-only = unbootable state).
+
+### 6. Communication history / approach
+
+- Initial question: can firmware be flashed over the network without opening the camera and without UART? (replace the Chinese backdoor FW with OpenIPC)
+- Clarified: the user's camera = Fullhan **FH8856V200 / PB1/PB4** (not the FH8852V201 from pavliha's repo — that was only the source of a complete analysis + the SuperUser password algorithm).
+- Analysis of issue **OpenIPC/firmware#1610**: telnet root exists, yet people flashed via UART. Reason (wiki `install-fullhan.md`): the OEM only accepts signed images → installing OpenIPC changes the U-Boot env (bootargs/mtdparts) at the U-Boot prompt. A root shell gives Linux, not a U-Boot prompt.
+- This camera (10.0.1.49): verified as PB1/IF56N, full backup done, OpenIPC image downloaded, **fw_setenv bypass confirmed feasible** (see §5).
+
+### 7. Flash script — `flash_openipc_pb1.py`
+
+A ready orchestration script (PC-side, Python), **parameterized by IP**. **Default = DRY RUN**
+(recon + backup + build slices + read-only tool test, **no writes**). Live flash with `--execute`.
+
+```
+# DRY RUN (writes nothing):
+python flash_openipc_pb1.py --ip <IP> --openipc-dir ./openipc --backup-dir ./bk_<IP>
+# LIVE flash:
+python flash_openipc_pb1.py --ip <IP> --openipc-dir ./openipc --backup-dir ./bk_<IP> --execute
+```
+
+**What the script does:** telnet login → verify PB1/IF56N → full backup (2x match) → build a tiled
+8 MB image (vendor U-Boot from mtd0 + uImage@0x50000 + rootfs@0x250000) → upload
+`flashcp`+`libc.so`+`fw_printenv`(+symlink `fw_setenv`) into /tmp → read-only env test →
+remember the **original bootargs/bootcmd for rollback**. **(with --execute):** `flashcp -v`
+mtd1/mtd2/mtd3, erase mtd4/mtd5, `fw_setenv` the new bootargs+bootcmd.
+
+**Then BEFORE rebooting it pulls the whole flash back to the PC and VERIFIES** (U-Boot code
+preserved, env CRC OK + contains the new bootargs/bootcmd, kernel and rootfs byte-identical,
+rootfs_data erased). Only then does it **ask interactively:** `[r]eboot into OpenIPC` /
+`roll[b]ack to original` / `[n] leave`. If verification FAILS it offers rollback automatically
+(the camera is still running vendor Linux — the reboot is the only point of no return, so a
+network rollback is possible up until then).
+
+**Rollback** = `flashcp` the original mtd1–mtd5 from the backup + `fw_setenv` back to the original
+bootargs/bootcmd + verify → optionally reboot into the vendor FW.
+
+**Tools in `openipc/`** (extracted from the OpenIPC rootfs, all ARMv6KZ+musl): `flashcp`,
+`fw_printenv`, `libc.so` (loader), `uImage.fh8856v100`, `rootfs.squashfs.fh8856v100`.
+
+**Literal env written to the camera (vendor U-Boot has no OpenIPC variables):**
+- `bootargs=mem=29M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)`
+- `bootcmd=sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000` (the leading `sleep 3` is the UART recovery pause — see §7i)
+- (values = OpenIPC defaults from `u-boot-fh8856v100-nor.bin`: osmem=29M, kernaddr=0x50000, rootaddr=0x250000, rootsize=0x500000; uImage Load/Entry=0xA0008000)
+
+#### Status and risks
+- The script is **syntax-checked and the tiled-image + read-back verify logic is verified
+  locally**. The end of the path (that vendor U-Boot boots the OpenIPC uImage) is the same as the
+  proven UART method from the wiki, only the write goes via Linux `flashcp` instead of U-Boot
+  `sf write`.
+- **A network rollback is possible up until the reboot** (vendor Linux still running). The
+  read-back verify before the reboot catches a bad write and offers a return to the original.
+- **Without UART there is no recovery once it has rebooted into a non-working system.** Residual
+  risk: "the bytes match, but OpenIPC doesn't boot on this HW" — the first (sacrificial) unit
+  verifies that. mtd0 (U-Boot) is not overwritten → the riskiest write is avoided.
+- OpenIPC U-Boot (`u-boot-fh8856v100-nor.bin`) is deliberately NOT flashed (its failsafe
+  network-recovery would help, but writing the bootloader is the riskiest). An optional extension
+  once the basic path is proven.
+
+### 7b. Script validation (code review, 2026-11-29) — 3 findings fixed
+
+A static review + checking the actual `flashcp` messages (`strings` on the binary) revealed:
+
+1. **[SERIOUS] The verify check was a no-op.** `flashcp -v` prints `"Verifying kb"` as a normal
+   PROGRESS message (always, even on success) and on error `"verification mismatch at 0x…"` —
+   both contain the substring `"verif"`. The script only checked `"verif" in out`, which was
+   **practically always true regardless of the outcome** — a real mismatch would pass undetected
+   (it would be caught by the final `verify_readback`, but the per-partition check was
+   useless/misleading).
+   **Fix:** check the real exit code (`; echo FLASHCP_RC=$?`) + explicitly look for
+   `"mismatch"/"fail"/"error"` in the text.
+2. **[SERIOUS] An error mid-flash = crash with no rollback offer.** An exception from
+   `do_flash`/`set_env`/`verify_readback` (e.g. `dump_flash` failing on an inconsistency during
+   read-back) fell through `try/finally` into a script crash — the camera was left in an unknown
+   state WITHOUT a rollback offer, even though it had not rebooted and rollback was still possible.
+   **Fix:** the whole live write is wrapped in `try/except` which, on ANY exception, offers
+   rollback just like a failed `verify_readback`.
+3. **[MEDIUM] Silent truncated upload.** None of the functions checked that the file was uploaded
+   to the camera in full (`ncat` timeout/race → `flashcp` would get truncated data).
+   **Fix:** `flashcp_part` and `upload_tools` now compare `wc -c` on the camera with the local
+   size BEFORE calling flashcp/chmod and fail immediately on a mismatch (without writing to flash).
+4. **[LOW] A fixed 240 s timeout for all partitions** — appfs (mtd2, 4 MB) on
+   ARM1176 @ ~600 BogoMIPS can be on the edge. Fix: timeout scaled by partition size.
+
+**What the review confirmed as CORRECT (not a bug):**
+- The "tiled" slicing along vendor mtd boundaries is mathematically correct, because mtd0–mtd5
+  are contiguous in flash with no gaps (verified from `/proc/mtd`) — even though the OpenIPC rootfs
+  (0x250000–0x750000) crosses the vendor boundaries mtd1/mtd2/mtd3, the joined slices after writing
+  yield a byte-identical result to one contiguous write.
+- The offset/size/CRC format of the U-Boot env (0x40000/0x10000/non-redundant) — verified live in
+  the previous session (fw_printenv read the env successfully).
+- mtd0 (U-Boot) is never edited by the flash write, only the env sub-region via fw_setenv.
+- Rollback uses the original backups (not the derived slices) — correct.
+
+**What the review COULD NOT verify statically — ADDED by a live test (see §7c):**
+- ~~The `fw_setenv` write path was never tested live~~ → **VERIFIED LIVE, it works.**
+- The real `flashcp` exit code on mismatch still didn't need testing (the live flash hadn't run
+  yet) — remains an open item for the first flash on a sacrificial camera.
+
+### 7c. LIVE TEST of the `fw_setenv` write — PASSED (10.0.1.49, 2026-11-29)
+
+A new script **`fw_setenv_livetest.py`** (reusing functions from `flash_openipc_pb1.py`) tests on
+the real camera **only a harmless scratch variable** (never bootargs/bootcmd):
+
+```
+python fw_setenv_livetest.py --ip <camera-ip> --openipc-dir ./openipc
+```
+
+**Procedure:** backup mtd0 → upload tools → `fw_setenv zz_livetest=hello_…` →
+readback → CRC + U-Boot code check → `fw_setenv zz_livetest` (unset) →
+readback → final mtd0 backup → cleanup.
+
+**Result: ALL 15 checks OK:**
+- `fw_setenv` SET and UNSET → exit code 0
+- the new variable appeared in env after SET, disappeared after UNSET
+- **`bootargs` and `bootcmd` stayed unchanged the whole time** (SET and UNSET)
+- env CRC valid after every step (SET, UNSET, final)
+- **U-Boot code (0x0–0x40000) unchanged** throughout
+- `mtd0` is NOT 100% byte-identical to the original (40 bytes differ out of 65536 in the env
+  region) — expected and harmless: when writing, fw_setenv typically changes the order/padding of
+  env entries, not just the target variable; **the content is verified identical** via `fw_printenv`
+  (bootargs/bootcmd/other keys match).
+- Camera cleaned up after the test (`cleanup_tmp`), telnet session closed.
+
+→ **This resolves the last major unknown from the code review: the write path works on this
+specific HW.** Only the live flash itself (kernel/rootfs) remains for the first verification on a
+sacrificial camera.
+
+(The script crashing on the very last line during the first run was cosmetic — the Windows cp1250
+console could not render the emoji in the print message; all checks ran and the camera was cleaned
+up BEFORE that error. Fixed by forcing UTF-8 stdout.)
+
+### 7d. Independent review (Opus, 2026-11-29) — 3 CRITICAL findings fixed
+
+An adversarial review ("how would I brick the camera with this?") + live read-only probes of the
+running system revealed that the script **did not account for the running vendor system during the
+flash at all**:
+
+1. **[BRICK] Reboot mid-flash.** `/usr/app/run.sh` (PID 574) is the supervisor:
+   it runs `/tmp/ipcam` and after it exits runs **`reboot`**. Erasing mtd2 (appfs) kills ipcam →
+   run.sh reboots the camera **mid-write** = brick.
+   **Fix:** `quiesce()` uses the vendor safeguard — `run.sh` has
+   `if [ -f /tmp/upgrade.flag ]; then exit; fi` before `reboot`. So the script does
+   `touch /tmp/upgrade.flag` → run.sh exits after ipcam dies, no reboot.
+2. **[BRICK] HW watchdog.** `ipcam` (PID 682) holds `/dev/watchdog` (fd 26) and feeds it.
+   After killing it the watchdog stops being fed → **HW watchdog reboots (~30 s)** mid-write of
+   the 4 MB. **Fix:** `start_watchdog_feeder()` — after killing ipcam the script feeds the
+   watchdog itself (originally `echo 1 > /dev/watchdog` every 3 s in a subshell — later proven
+   wrong, see §7e).
+3. **[FAILS] Dependency on `/usr/app/bin/flash_erase`.** `do_flash` erased mtd4/mtd5 with this
+   tool — but `/usr/app` is on mtd2, which was just overwritten → the tool is gone.
+   **Fix:** flashcp ALL of mtd1–mtd5 from the tiled slices (mtd3/4/5 are 0xFF →
+   flashcp erases and VERIFIES them); no dependency on /usr/app. flash_erase removed entirely.
+
+**Verified live (read-only, without disturbing the production camera):**
+- `/` is **`rootfs` in RAM** → `/bin/sh`, busybox, `rm/wc/ps/kill/cat/inetd` survive erasing
+  mtd2 (the only /usr/app dependency = flash_erase, removed).
+- PID detection (`ps|grep|awk`) returns correctly: ipcam=682, thttpd=780, run.sh=574.
+- The watchdog feeder syntax works on busybox ash.
+- **The feeder subshell SURVIVES the telnet session closing** (reparented to init) — a safety
+  plus: if the script dies / the network drops, the camera does NOT reboot into a half-written
+  state, it just waits stopped (you can reconnect and finish/rollback).
+  The feeder can only be killed via its PID (killing `sleep` just respawns it) → the PID is stored
+  in `/tmp/wd.pid`.
+
+**Own bugs fixed during the review:**
+- `quiesced=True` was set only after the whole `do_flash` → on a flashcp failure mid-way the
+  handler would wrongly conclude "flash didn't start". Fixed: `quiesce()` is split out, the flag is
+  set right after it.
+- The "feeder running" check via `ps | grep /dev/watchdog` would not work (the redirect isn't in
+  `ps`). Fixed to a PID check.
+- The warning "closing the script = instant brick" was inaccurate (the feeder survives) → clarified.
+
+**Flow model after the fixes (every path ends in a known state):**
+- quiesce fails before killing ipcam → camera untouched, done.
+- exception after quiesce → auto-rollback to vendor + reboot.
+- verify FAILED → offer rollback+reboot; if declined, NOT rebooting (safe limbo).
+- verify OK → choose reboot into OpenIPC / rollback to vendor.
+
+**Still unverified (only on a sacrificial camera):** the actual watchdog takeover after ipcam
+dies, that `upgrade.flag` really prevents the reboot, that flashcp succeeds into the mounted mtd2,
+and that OpenIPC boots. Recommendation: DRY RUN, then `--execute` on a sacrificial unit with UART
+prepared as a recovery.
+
+### 7e. LIVE watchdog testing (2026-11-29) — the original quiesce was WRONG, fixed and VERIFIED
+
+On request to test `upgrade.flag` live (without a flash, with permission to reboot the camera) I
+ran a series of tests which revealed that **the quiesce from §7d would brick the camera** — and
+found and VERIFIED live the correct solution. (The camera recovered on its own by reboot after
+every test.)
+
+**What the tests showed (step by step):**
+1. `touch /tmp/upgrade.flag` + `kill -9 ipcam` → **the camera REBOOTED anyway ~7 s** (uptime
+   2006454→129 s). So upgrade.flag did NOT prevent the reboot — the reboot isn't done by run.sh.
+2. Kill ipcam + system_wapper + run.sh at once → **still reboots ~1–2 s**. So neither run.sh nor
+   system_wapper does the reboot → **it's the HW watchdog** (`/dev/watchdog`, held by `ipcam`
+   fd 26).
+3. Streaming test: after killing ipcam, `/dev/watchdog` is **BUSY for ~4–5 s** (ipcam process
+   teardown), then free; `echo 1 > /dev/watchdog` does **NOT feed the watchdog** (the writes
+   succeeded but it rebooted at ~7 s anyway). → the FH driver wants **ioctl(WDIOC_KEEPALIVE)**,
+   not a write.
+4. **SIGTERM** instead of -9: ipcam runs a graceful shutdown ~15 s (and FEEDS the watchdog), then
+   exits cleanly; reboot ~2 s after its exit. Key: a clean exit = fast fd release (not a teardown).
+5. **SOLUTION (verified):** OpenIPC `/tmp/flashcp` is a busybox multicall and contains the applet
+   **`watchdog`** (ioctl keepalive + SETTIMEOUT). Symlink `/tmp/watchdog`→`/tmp/flashcp`,
+   run in a tight retry loop `( while true; do /tmp/libc.so /tmp/watchdog -F -T 60 -t 2
+   /dev/watchdog && break; usleep 200000; done )`. After `kill -TERM ipcam` the applet grabbed the
+   fd at the moment of release (~T=16 s), set a 60 s timeout, feeds every 2 s →
+   **the camera survived 45 s+ (far past the reboot window). PROVEN.**
+
+**Script fixes (quiesce):**
+- `kill -9` → **`kill -TERM`** (graceful; clean fd release), + wait up to 25 s for ipcam to exit.
+- `echo > /dev/watchdog` feeder → **OpenIPC `watchdog` applet** (ioctl) in a retry loop,
+  started BEFORE the kill, grabs the fd right after release.
+- **Takeover verification**: after ipcam exits, quiesce checks that the applet `/tmp/watchdog -F`
+  is running; if not → ABORT (the flash doesn't start, the camera reboots into the vendor).
+- `upgrade.flag` kept (prevents the run.sh reboot loop, independent of the HW watchdog).
+- Confirmed live: the applet feeder **survives the telnet session closing** (held the camera ~96 s
+  after closing) → safe limbo if the script dies.
+
+**Still NOT verified (only on a sacrificial camera):** that flashcp succeeds into mtd2 while the
+system is (gracefully) stopped, and that OpenIPC boots. But **the biggest blocker (watchdog) is
+solved and verified.**
+
+### 7f. End-to-end verification of the script WITHOUT flash/env (2026-11-29) — ALL PASSED
+
+Ran the whole script (real functions) up to the write phase, on the live camera 10.0.1.49:
+recon → backup(2x) → build slices → upload tools → **quiesce** → test uploading all
+slices into /tmp → reboot. Only `flashcp` (flash write) and `fw_setenv` (env) were skipped.
+
+**Memory — the main question — ANSWERED: it fits comfortably.**
+- Total Linux RAM **32 MB**, ~12 MB free (with ipcam), ~14 MB after quiesce.
+- **tmpfs `/tmp` = 16 MB** (16152 kB), ~10–11 MB available.
+- Tools in /tmp (flashcp+libc+fw_printenv) = ~1.4 MB.
+- Slices are uploaded **one at a time** and deleted immediately → peak /tmp = tools + the largest
+  slice.
+- **The test uploaded all slices OK:** mtd1 (2.5 MB), **mtd2 (4 MB) OK — free RAM afterwards
+  10,348 kB**, mtd3/4/5 OK. Peak /tmp ~5.4 MB out of 16 MB → large margin.
+- → **No risk of running out of memory.**
+
+**What else the test confirmed:**
+- backup 2x (SHA match); fw_printenv reads env (read-only).
+- **quiesce ran and the camera did NOT reboot** during the whole destructive-prep phase
+  (~40 s+ after ipcam died): `kill -TERM` → ipcam exited in ~6 s → **the watchdog applet
+  (PID 3325) took over and held the system**. The takeover check in the script works.
+- After the test the script rebooted the camera → the vendor came up normally (ipcam running).
+
+**Bug found and fixed during this test:**
+- PID parsing in `quiesce` (`ps|grep|awk` → python `.split()`) occasionally caught a telnet
+  sentinel fragment (`ipcam=['_C""E_816649___','682']`). It worked (kill ignores an invalid PID),
+  but a junk token could theoretically be a valid foreign PID. **Fixed** with a helper `_pids()`
+  — it filters to numeric tokens only, so nothing but a real PID ever reaches `kill`.
+
+**Status:** the script is functional and complete all the way to the write point. The only thing
+that can't be verified without a real write: the `flashcp` into mtd + `fw_setenv` env + OpenIPC
+boot — that is for a sacrificial camera.
+
+### 7g. 🎉 LIVE FLASH SUCCESSFUL — OpenIPC IS RUNNING (2026-11-29)
+
+The network flash (`--execute --auto`) on 10.0.1.49 **PASSED** — the vendor backdoor FW was
+replaced with OpenIPC, **entirely over the network, without UART, without disassembly**.
+
+**Course (2nd attempt, after fixing the emoji bug):**
+- recon ✓ → backup 2x (SHA da6ef93d…) ✓ → build slices ✓ → upload tools ✓
+- **quiesce** ✓ — `kill -TERM` ipcam, exited in 16 s, **watchdog applet (PID 1419) took over**,
+  the camera did NOT reboot during the whole flash
+- **flashcp mtd1–mtd5 all RC=0** ✓ → **fw_setenv** (OpenIPC bootargs/bootcmd) ✓
+- **`[verify] ✅ ALL GOOD`** — the read-back confirmed U-Boot preserved, env new (CRC OK),
+  kernel+rootfs byte-identical, rootfs_data erased
+- `--auto` → **reboot into OpenIPC**
+
+**The camera now runs OpenIPC at `10.0.1.18`:**
+- SSH (dropbear) :22 OPEN · RTSP (majestic) :554 OPEN · web :80 → `/setup.html` (OpenIPC UI)
+- vendor telnet backdoor :2360 **CLOSED** (the vendor is gone)
+- login: **root / 12345** (default — CHANGE IT IMMEDIATELY via /setup.html!)
+
+**Why .18 and not .49 (the IP changed):**
+- The vendor had its MAC stored in the **config partition (mtd4)** = `F6:3A:80:AA:AA:AA`, which
+  the flash erased (it is in the OpenIPC rootfs_data region).
+- OpenIPC `get_mac` takes the MAC from the **U-Boot env `ethaddr`** = placeholder
+  `10:20:30:40:50:60` (which we kept) → different MAC → different DHCP lease → **10.0.1.18**.
+- It is stable (the MAC in env is persistent → the same lease). If .49 is needed back:
+  `fw_setenv ethaddr F6:3A:80:AA:AA:AA` + reboot (or a DHCP reservation for the new MAC).
+- The script's postcheck therefore reported "SSH :22 did not come up" (it looked at .49) —
+  a **false negative**, the camera is alive at .18.
+
+**Note on the env placeholder MAC:** `10:20:30:40:50:60` is non-unique — if several units were
+flashed, they would all want the same MAC → collision. For a fleet: after the flash set a unique
+`ethaddr` (ideally the original vendor MAC from mtd4 BEFORE erasing, or a random 02:…).
+
+### 7h. MAC address source — confirmed + MAC preservation in the script (2026-12-01)
+
+**Question: does the vendor read the MAC from mtd5 (data)? → NO. It is in mtd4 (config).**
+
+Unsquashfs'd the vendor appfs (mtd2) from the backup → `/usr/app/setmac.sh`:
+```sh
+maccfg=/tmp/etc/config/mac.conf      # = mtdblock4 (config partition)
+. $maccfg
+[ -n "$mac" ] && ifconfig eth0 hw ether $mac
+```
+- **`mtd4` (config) contains `mac.conf` → `mac=F6:3A:80:15:E5:84`** (verified in both backups).
+- ~~`mtd5` (data) contains NO MAC~~ — **wrong, corrected 2026-12-03:** mtd5 holds the factory
+  product info at 0x7FF000 with the **factory MAC at +0x0C** in binary (see `MAC.md`, §7j).
+- The env holds only the placeholder `ethaddr=10:20:30:40:50:60` (Fullhan U-Boot default).
+- Confirmed in issue #1610 (attila-lendvai, comment 26): "real address is set from Linux,
+  from /tmp/etc/config/mac.conf on the config partition".
+
+**How OpenIPC handles it** (openipc-ai, issue #1610, comments 21/23):
+- Since PR #3002, `check_mac` replaces the placeholder `10:20:30:40:50:60` with a stable
+  per-camera `02:…` address. **BUT if `ethaddr` is NOT the placeholder, `check_mac` leaves it alone.**
+
+**Script fix (MAC preservation) — keeps the original IP:**
+- New function `read_vendor_mac(cam)`: BEFORE `quiesce` it reads the MAC from
+  `/tmp/etc/config/mac.conf` (fallback `/sys/class/net/eth0/address`); ignores the placeholder
+  `10:20:30:40:50:60`.
+- After `set_env` it writes `fw_setenv ethaddr <vendor_mac>` → OpenIPC's `check_mac` leaves it →
+  **the camera keeps the original MAC → the same DHCP lease/IP as the vendor.**
+- If the MAC = placeholder / not found → ethaddr is not set and OpenIPC makes a stable `02:`
+  (still a stable IP, just different from the vendor one).
+
+→ **This camera (10.0.1.18)** was flashed BEFORE this fix, so it got the placeholder MAC and a
+different IP. It can be moved back to .49: on OpenIPC `fw_setenv ethaddr F6:3A:80:15:E5:84` + reboot.
+
+### 7i. U-Boot recovery pause (`sleep 3` in bootcmd) — brick-safety (2026-12-01)
+
+**Problem (OpenIPC/firmware#1610):** on this U-Boot *no key stops autoboot*. The
+`Hit any key to stop autoboot: 5 … 0` countdown runs and boots regardless — Ctrl-C, Shift+H,
+every key is ignored (captured on serial by @darrylb123). So if a flashed camera doesn't come up
+there is normally **no way to reach the `U-Boot>` prompt** over UART to fix the env; only shorting
+the SPI-flash pins recovers it.
+
+**Fix (proven on a real PB1 by @darrylb123; OpenIPC wiki PR #673):** start `bootcmd` with a
+`sleep`. U-Boot's `sleep` polls for Ctrl-C while it waits, and aborting it stops the rest of
+`bootcmd` → you drop straight to `U-Boot>`. A normal boot (no Ctrl-C) is unaffected, only ~3 s
+slower. If this U-Boot had no `sleep` it would print an unknown-command error and boot anyway, so
+the camera still starts either way. (`bootdelay` is left as the vendor value — it only lengthens
+the boot and does not create a stoppable window; the `sleep` is what matters.)
+
+**In the script (`flash_openipc_pb1.py`):**
+- `BOOT_SLEEP = 3` constant → `BOOTCMD` = `sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000` (set `BOOT_SLEEP = 0` to disable the pause).
+- `verify_readback` now also checks the read-back env **contains `bootcmd=sleep `**. If the pause
+  is missing it is reported as a failure, which blocks the reboot prompt — so you cannot flash a
+  camera that would have no UART recovery window.
+
+**Recovery in practice:** connect UART, power on, hold Ctrl-C; at `U-Boot>` fix the env
+(`setenv bootcmd …; setenv bootargs …; saveenv`) or TFTP-boot a known-good image.
+
+### 7j. Vendor U-Boot `bootupdate` network flasher + the factory block (2026-12-03)
+
+The vendor U-Boot's `bootupdate` (first in the stock `bootcmd`) is a **network flasher**. At boot it
+broadcasts to UDP 10088. If `tools/fh_bootupdate.py` answers from the same L2 segment, it takes a
+raw flash image (CRC32-checked; identical 64 KiB blocks are skipped). That is **UART-free
+recovery**, even when OpenIPC does not boot. Protocol and risks: `OPENIPC_PORT.md` and
+`../pb4/OPENIPC_PORT.md`.
+
+Two things the first install got wrong, both fixed on this camera:
+- `bootcmd` had dropped `bootupdate`. It is now `bootupdate; sleep 3; …` (`retrofit_bootcmd.sh`
+  does this on a running OpenIPC camera).
+- `rootfs_data` ran to the end of the flash and erased the **factory product info at 0x7FF000**
+  (magic `0x12345678`, factory MAC). Without it `bootupdate` returns at once. Fix:
+  - `mtdparts=…,640k(rootfs_data),64k(factory)`;
+  - restore 0x7F0000–0x7FFFFF from the camera's own stock backup into the new `factory` mtd5.
+
+  Afterwards a listener on the same /24 received the three `try` broadcasts at boot, and OpenIPC
+  came up normally.
+
+The migration script now does both from the start.
+
+### 8. Status
+- Camera on OpenIPC at its original IP (original MAC via `ethaddr`). `bootcmd` has `bootupdate;
+  sleep 3;`, and the factory block is restored.
+- Open: run the full `fh_bootupdate.py flash` transfer once on hardware (so far only against a
+  simulator). Start with the no-op test: `--size 0x10000` from a fresh dump.
+
+---
+
+# Stock firmware recon (2024-11, firmware 1.8.89)
+
+Raw command output from a stock PB1 over the root telnet.
 
 ```
 telnet 10.0.0.35 2360

@@ -99,7 +99,8 @@ mtd1 0x050000 0x280000  kernel  (uImage, magic 0x27051956)
 mtd2 0x2D0000 0x440000  appfs   (squashfs, /usr/app)
 mtd3 0x710000 0x090000  custom  (jffs2 -> /tmp/etc/custom)
 mtd4 0x7A0000 0x050000  config  (jffs2 -> /tmp/etc/config, holds mac.conf + ipcam.conf)
-mtd5 0x7F0000 0x010000  data    (opaque factory data, no MAC)
+mtd5 0x7F0000 0x010000  data    (factory "product info" at 0x7FF000: magic 0x12345678, the FACTORY MAC at +0x0C;
+                                 required by U-Boot `bootupdate`, see "Network flashing without UART")
 ```
 
 `config` (0x7A0000) and `data` (0x7F0000) are at the **same offsets** as the V100 PB1; only
@@ -312,7 +313,8 @@ So the MAC depends on OpenIPC being able to **read** the env:
    **Linux `fw_setenv` CANNOT write this env**. Verified live: with sector 0x1000 the result is
    `MTD erase error … Invalid argument`, and with sector 0x10000 it is `Environment does not start
    on (erase) block boundary`. So **set bootargs/bootcmd/ethaddr from U-Boot** (`setenv`/`saveenv`);
-   the V200 flash is UART-only. The script's dry run reads the env (sector 0x1000) to confirm the
+   from Linux the V200 flash is UART-only. Alternatively, the env can be written over the network
+   by the vendor U-Boot's `bootupdate` (see the section below). The script's dry run reads the env (sector 0x1000) to confirm the
    location. Still bench-confirm the boot.
 
 7. **UART pads**: no PB4 board photo or UART capture is public yet. In #1610 (comment #135) openipc-ai
@@ -356,6 +358,130 @@ is the largest pool reported streaming two channels on a 128 MB chip.
 - JPEG snapshot channel
 - motion detection
 
+## Network flashing without UART: vendor U-Boot `bootupdate` (HSBTUPV1)
+
+Reverse-engineered on 2026-12-03 from the vendor U-Boot 2010.06 in our mtd0 (identical on
+10.2.1.251 and 10.2.1.250). The same protocol is in the PB1's V100 U-Boot (see `pb1/OPENIPC_PORT.md`).
+The camera side was **verified live on a PB1**: the broadcasts arrive and an unanswered `bootupdate`
+boots on. The full transfer (`flash`) has so far run only against a simulator written from the
+same disassembly.
+
+The stock `bootcmd` starts with `bootupdate`, the command "update firmware from network or sd
+card". The network part:
+
+1. At every boot the U-Boot sends a UDP **broadcast** to `255.255.255.255:10088`, from source IP
+   `0.0.0.0` (seen live on the PB1; it does not load `ipaddr`) and a random port above 1023. It tries 3 times, 1 s apart.
+   With no answer it prints `net update try timeout` and the bootcmd continues. This is the
+   ~3 s pause where Ctrl-C stops the stock boot.
+2. Packet: a 0x30-byte header, then the payload.
+
+   | Offset | Content |
+   | --- | --- |
+   | `0x00` | magic `HSBTUPV1` |
+   | `0x08` | 16-byte camera ID: MAC first, then bytes from the product info; the server must echo it, or the camera drops the packet as `not my packet` |
+   | `0x18` | image version |
+   | `0x28` | command, u32 LE |
+   | `0x2C` | payload length, u32 LE |
+   | `0x30` | payload |
+
+3. Exchange:
+
+   | Cmd | From | Payload |
+   | --- | --- | --- |
+   | 0 try | camera | `product` env (`PB`) |
+   | 1 server | PC | 10 B: server IP, reply IP, reply port (BE) |
+   | 2 start | camera | – |
+   | 3 size | PC | image size (multiple of 64 KiB, ≤ 8 MB, ≤ flash), block size |
+   | 4 ready | camera | – |
+   | 5 data | PC | index (u32) + one block, stored at `0xA1000000 + index*block` |
+   | 6 ack | camera | index |
+   | 7 finish | PC | CRC32 (zlib) of the image + flags (bit1 erase vendor `config`, bit2 `custom`) |
+   | 8 bad CRC | camera | – (nothing written) |
+   | 9 progress | camera | percent, 100 |
+   | 10 done | camera | – |
+
+   Each step must come within about 3 s; the camera's timer restarts on every valid packet.
+4. **Write:** only after the CRC matches. The image is written **raw from flash offset 0**, in 64
+   KiB blocks. **Each block is first compared with the flash and skipped if identical**, then
+   erased and written. No header, encryption or signature. CRC32 = `zlib.crc32`, checked against
+   the vendor's own `WROK` image-info blocks.
+5. The SD-card path (`PB_update.rom` / `PB_recovery.rom` with a `HUFH` header) is separate and
+   irrelevant here: the PB4 has no SD slot.
+
+**Precondition (found on the live PB1, 2026-12-03): the factory product info must be in flash.**
+Before any network step, `bootupdate` reads 0x7F0000–0x7FFFFF (vendor `data`/mtd5) and needs the
+magic `0x12345678` at **0x7FF000**. Without it, it prints `no product info` and **returns without
+sending anything**. That block is present in every stock dump (both PB4s and the PB1). It holds:
+
+| Offset | Content |
+| --- | --- |
+| `+0x00` | magic |
+| `+0x04` | 4 bytes |
+| `+0x08` | 4 bytes |
+| `+0x0C` | **the camera's factory MAC** (6 bytes, same as `mac.conf`) |
+
+**The usual OpenIPC install erases it.** `rootfs_data` covers 0x750000 to the end of the flash, and
+the recipe runs `sf erase 0x750000 0xb0000`. Test on the PB1 at 10.0.1.49 (OpenIPC,
+`bootcmd=bootupdate; sleep 3; …`, listener on the same /24):
+- the camera rebooted and came up fine, so `bootupdate` does not block the boot;
+- **no broadcast arrived**: 0x7FF000 there is erased, and the last 64 KiB block holds only a jffs2
+  cleanmarker of the overlay.
+
+**For `bootupdate` to keep working after OpenIPC:**
+- the last 64 KiB (0x7F0000–0x7FFFFF) must keep the vendor data block;
+- `mtdparts` must end `rootfs_data` before it, for example
+  `…,5120k(rootfs),640k(rootfs_data),64k(factory)` (rootfs_data 0x750000–0x7EFFFF).
+
+**Done** (2026-12-03):
+- PB1/PB4 scripts and `build-pb4`: `mtdparts=…,640k(rootfs_data),64k(factory)`; the image keeps
+  0x7F0000–0x7FFFFF from the backup and `verify_readback` checks it.
+- The PB4 UART recipe erases only `sf erase 0x750000 0xa0000`.
+- `fh_bootupdate.py flash` refuses an image that would erase the product info.
+
+**Verified live on the PB1 at 10.0.1.49**, after:
+1. a new `mtdparts` (the overlay's last block held only a cleanmarker; usage 244 of 640 KiB);
+2. a reboot;
+3. `flashcp` of the factory block from its stock backup into the new `factory` mtd5.
+
+At the next boot the listener on the same /24 received **three `try` packets** (`product='IF56N'`,
+factory MAC), 1 s apart, about 14 s after `reboot`. The camera then booted OpenIPC normally:
+majestic ran, and IP and MAC were unchanged.
+
+**What it means:**
+- **The env can be written over the network.** Build an 8 MB image with the env at 0x4F000
+  rewritten (`tools/fh_bootupdate.py build-pb4`) and send it. The camera rewrites the env block
+  and the changed kernel/rootfs blocks; the U-Boot code blocks are identical and skipped.
+- **Risk:** block 0x40000–0x4FFFF holds the U-Boot tail (to 0x48380) *and* the env, so changing
+  the env rewrites that whole block. A power loss in that ~1 s needs an SPI programmer; the
+  vendor's own update has the same risk. Everything else is recoverable by the same path.
+- **After a transfer that changed the env, power-cycle once.** The running U-Boot still holds
+  the old env in RAM, so it boots the new kernel with the old bootargs (OpenIPC kernel with
+  `root=/dev/mtdblock2`, a panic with no `panic=`). The next boot reads the new env.
+- **UART-free recovery stays possible if `bootcmd` keeps `bootupdate`.** The scripts now write
+  `bootupdate; sleep 3; sf probe 0; …`: network recovery first, then the Ctrl-C pause for UART.
+  With OpenIPC's `mtdparts` (no `appfs`), `bootupdate` prints `found no image …`, tries the absent
+  SD card, and returns. The `;` makes the bootcmd go on, so boot is ~3 s slower and otherwise
+  unchanged (confirmed on the PB1: with no server it boots normally).
+- **Same L2 segment required.** The try is a limited broadcast. The PC (or any box with Python 3)
+  must sit on the camera's switch/VLAN; a routed/VPN path will not see it. The tool answers with
+  broadcasts too (reply IP `255.255.255.255`), so the PC's own IP does not matter.
+- **Security:** anyone on that L2 segment can reflash a camera at boot this way, as with stock.
+
+**Tool: [`tools/fh_bootupdate.py`](../tools/fh_bootupdate.py)** (standard library only):
+```powershell
+# 1) passive: see the camera's broadcast at boot (answers nothing), then `reboot` the camera
+py -3 tools\fh_bootupdate.py listen --bind <PC IP in the camera LAN>
+# 2) no-op end-to-end test: first 64 KiB, identical to the flash -> CRC ok, nothing written
+py -3 tools\fh_bootupdate.py flash --image <fresh dump> --current <fresh dump> --size 0x10000 --bind <PC IP>
+# 3) OpenIPC image with the env rewritten (vendor U-Boot kept) and its transfer
+py -3 tools\fh_bootupdate.py build-pb4 --backup <fresh dump> --uimage uImage.fh8856v200 --rootfs rootfs.squashfs.fh8856v200 --mac <mac.conf> --out pb4_openipc.bin
+py -3 tools\fh_bootupdate.py flash --image pb4_openipc.bin --current <fresh dump> --allow-env-block --bind <PC IP>
+```
+`flash` refuses an image whose blocks below 0x50000 differ from `--current`, except the env block
+when `--allow-env-block` is given. `--current` must be a **fresh** dump: an old one would roll the
+vendor jffs2 `custom`/`config` blocks back. In the simulator a full 8 MB image took ~26 s at 1 KiB
+per packet, and retransmits of dropped packets worked.
+
 ## Alternative: OpenIPC U-Boot (makes `fw_setenv` work; NOT the current plan)
 
 `u-boot-fh8856v200-nor.bin` is in the firmware release `latest`. It is mainline U-Boot 2022.10
@@ -391,7 +517,7 @@ units. `flash_openipc_pb4_v200.py` does not do it.
 
 ## Migration script (`flash_openipc_pb4_v200.py`)
 
-A **minimal-diff clone** of the proven PB1 script `pc1_kancl/flash_openipc_pb1_en.py`. About 85
+A **minimal-diff clone** of the proven PB1 script [`pb1/flash_openipc_pb1.py`](../pb1/flash_openipc_pb1.py). About 85
 changed lines; every function and the whole flash/rollback flow are the PB1 code unchanged. What
 differs is listed in the script header:
 - partition table + recon (`product=PB`, `FH8856V200`, mtd2 4352K, mtd3 576K)

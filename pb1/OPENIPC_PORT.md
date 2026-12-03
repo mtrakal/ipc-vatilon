@@ -78,3 +78,56 @@ OpenIPC: use luma night mode, drop `lightSensorPin`, set `lightMonitor:false`.
 
 Real MAC in `mtd4` `/tmp/etc/config/mac.conf`; env placeholder `10:20:30:40:50:60`. After flashing,
 `fw_setenv ethaddr <mac>` to keep the DHCP IP (the migration script does this automatically).
+
+## Network flashing without UART: vendor U-Boot `bootupdate` (HSBTUPV1)
+
+The PB1's vendor U-Boot 2010.06 (V100, at flash 0x10000, 0x2D800 B, so it ends at 0x3D800) has the
+same network flasher as the PB4's. The command `bootupdate` ("update firmware from network or
+sd card") runs from the stock `bootcmd`. Reverse-engineered on 2026-12-03, compared function by
+function with the PB4 U-Boot. Both have the same:
+- magic `HSBTUPV1`
+- UDP port **10088** (`0x2768`), with the camera's try broadcast to `255.255.255.255`
+- commands 0–10 and the 0x30-byte header
+- CRC32 (zlib) check, then a raw write from flash offset 0 that skips identical 64 KiB blocks
+
+Struct offsets differ, logic is the same. One PB1-only detail: on the `server` packet it may set
+an Ethernet address derived from the server IP (`f2:68:<ip>`). The PC tool answers with
+broadcasts anyway. The protocol, its risks and the PC tool
+[`tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) are described in
+[`pb4/OPENIPC_PORT.md`](../pb4/OPENIPC_PORT.md) (section "Network flashing without UART").
+
+PB1 specifics:
+- The env is the whole 64 KiB block at 0x40000, and U-Boot ends at 0x3D800. **Rewriting the env
+  through `bootupdate` therefore does not touch U-Boot code** (unlike the PB4, where U-Boot runs
+  into the env block).
+- On OpenIPC the env is also writable from Linux (`fw_setenv`), so `bootupdate` is mainly the
+  **UART-free recovery** path. It works only while `bootcmd` still starts with `bootupdate`, and
+  the PC must be in the same L2 segment as the camera.
+- **Precondition:** the factory product info at 0x7FF000 must survive. The migration script now keeps
+  0x7F0000–0x7FFFFF and uses `640k(rootfs_data),64k(factory)`.
+- The OpenIPC install guide and the older migration script set `bootcmd=sleep 3; sf probe 0; …`,
+  which **drops** `bootupdate`. Put it back on an installed camera with:
+  ```sh
+  fw_setenv bootcmd 'bootupdate; sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000'
+  ```
+  The migration script (`KEEP_BOOTUPDATE = True`) now writes this bootcmd. `bootupdate` costs ~3 s
+  per boot. With OpenIPC's `mtdparts` it prints `found no image …`, finds no SD card and returns,
+  and the `;` keeps the boot going. That is read from the code, not yet observed on a boot.
+- Done on the PB1 at 10.0.1.49 (OpenIPC, vendor U-Boot) on 2026-12-03. The env was backed up
+  first; after `fw_setenv` the env CRC was valid and the read-back `bootcmd` was the new one.
+- **Live test after a reboot:** the camera boots normally with `bootupdate` at the front, but **sends
+  no broadcast**. A listener on the same /24 (`tools/fh_bootupdate.py listen`) saw nothing, and the
+  Windows firewall was off. The cause is in the U-Boot: `bootupdate` first needs the factory
+  **product info at 0x7FF000** (magic `0x12345678`, with the factory MAC at +0x0C), else it prints
+  `no product info` and returns. The stock PB1 dump has that block (MAC `f6:3a:80:15:e5:84`).
+  OpenIPC's `rootfs_data` (to the end of the flash) erased it; the last 64 KiB now holds only a
+  jffs2 cleanmarker. **Fixed the same day:**
+  1. Backups: `env`, `rootfs_data` and the empty `factory` block.
+  2. `fw_setenv bootargs` with `mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)`,
+     then a reboot. The overlay mounted fine at 640 KiB (244 KiB used).
+  3. `flashcp` of 0x7F0000–0x7FFFFF from the camera's stock backup into mtd5 `factory`; the read-back was identical.
+  4. A reboot: the listener received **3× `try`** (`product='IF56N'`, MAC `f6:3a:80:15:e5:84`), and OpenIPC
+     came up normally.
+
+  For another PB1 already on OpenIPC, the same steps apply. Only restore the factory block from
+  **that camera's own** stock backup: it carries its factory MAC.

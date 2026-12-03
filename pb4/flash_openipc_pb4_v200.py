@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # flash_openipc_pb4_v200.py  —  PB4 (Fullhan FH8856 V200 / GC4653) variant of
-#                                pc1_kancl/flash_openipc_pb1_en.py (kept as a minimal diff)
+#                                pb1/flash_openipc_pb1.py (kept as a minimal diff)
 #
 #  PB4 DIFFERENCES vs PB1 (everything else is the PB1 code unchanged):
 #   - partition table (mtd2 4352K, mtd3 576K), recon checks product=PB + FH8856V200
@@ -57,18 +57,27 @@ ENV_OFF, ENV_SIZE = 0x4F000, 0x1000   # PB4: 4 KiB env (CRC-valid in the dump an
 KERN_OFF, KERN_MAX = 0x50000, 0x200000
 ROOT_OFF, ROOT_MAX = 0x250000, 0x500000
 RDATA_OFF = 0x750000
+# Last 64 KiB = vendor factory block: product info at 0x7FF000 (magic 0x12345678, factory MAC at +0x0C).
+# KEPT from the backup: U-Boot `bootupdate` (network recovery) returns early without it.
+FACTORY_OFF = 0x7F0000
 FW_ENV_CONFIG = "/dev/mtd0 0x4F000 0x1000 0x1000\n"   # READ works; WRITE -> EINVAL (64 KiB erase only)
 ENV_WRITABLE_FROM_LINUX = False   # PB4: see header. Only flip after a live write round-trip succeeds.
 BOOTARGS = ("mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 "
             "rootfstype=squashfs init=/init "
-            "mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)")
+            "mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)")
 # U-Boot recovery pause: on this board NO key stops autoboot ("Hit any key to stop
 # autoboot" counts down and boots regardless). So bootcmd starts with `sleep N`, which
 # U-Boot's sleep DOES abort on Ctrl-C -> drops to the U-Boot> prompt over UART. Proven on
 # a real PB1 (OpenIPC/firmware#1610; OpenIPC wiki PR #673). Set to 0 to disable the pause
 # (then a bad flash is only recoverable by shorting the SPI-flash pins).
 BOOT_SLEEP = 3
-BOOTCMD = (("sleep %d; " % BOOT_SLEEP if BOOT_SLEEP > 0 else "")
+# Keep the vendor U-Boot's network flasher: `bootupdate` broadcasts to UDP 10088 for ~3 s at
+# every boot and, if tools/fh_bootupdate.py answers from the same L2 segment, takes a raw
+# flash image (CRC32-checked, identical 64 KiB blocks skipped) -> UART-free recovery even if
+# OpenIPC does not boot. Without an SD card or a server it just times out and returns.
+KEEP_BOOTUPDATE = True
+BOOTCMD = (("bootupdate; " if KEEP_BOOTUPDATE else "")
+           + ("sleep %d; " % BOOT_SLEEP if BOOT_SLEEP > 0 else "")
            + "sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000")
 
 IAC=255; DO,DONT,WILL,WONT,SB,SE=253,254,251,252,250,240
@@ -171,6 +180,7 @@ def backup(cam, ip, outdir):
 def build_full(backup8m, openipc_dir):
     full=bytearray(b"\xff"*TOTAL)
     full[0:0x50000]=backup8m[0:0x50000]     # vendor U-Boot + env (env is later edited by fw_setenv)
+    full[FACTORY_OFF:TOTAL]=backup8m[FACTORY_OFF:TOTAL]   # factory product info + factory MAC (bootupdate needs it)
     uimg=open(os.path.join(openipc_dir,"uImage.fh8856v200"),"rb").read()
     root=open(os.path.join(openipc_dir,"rootfs.squashfs.fh8856v200"),"rb").read()
     if len(uimg)>KERN_MAX: raise RuntimeError("uImage > 2048k")
@@ -365,7 +375,7 @@ def verify_readback(cam, ip, orig8m, uimg, root):
     if crc_stored!=crc_calc: issues.append("env CRC mismatch (0x%08X != 0x%08X)"%(crc_stored,crc_calc))
     if BOOTARGS.encode() not in env: issues.append("env does NOT contain the new bootargs")
     if BOOTCMD.encode() not in env: issues.append("env does NOT contain the new bootcmd")
-    if BOOT_SLEEP > 0 and b"bootcmd=sleep " not in env:
+    if BOOT_SLEEP > 0 and (b"sleep %d; " % BOOT_SLEEP) not in env:
         issues.append("env bootcmd has NO 'sleep' recovery pause -> Ctrl-C cannot stop "
                       "U-Boot autoboot over UART (only shorting the flash pins could recover)")
     # kernel
@@ -375,7 +385,8 @@ def verify_readback(cam, ip, orig8m, uimg, root):
     if rb[ROOT_OFF:ROOT_OFF+len(root)]!=root: issues.append("rootfs MISMATCH")
     if set(rb[ROOT_OFF+len(root):RDATA_OFF])!={0xFF}: issues.append("gap after rootfs is not 0xFF")
     # rootfs_data erased
-    if set(rb[RDATA_OFF:TOTAL])!={0xFF}: issues.append("rootfs_data (0x750000-0x800000) is not erased")
+    if set(rb[RDATA_OFF:FACTORY_OFF])!={0xFF}: issues.append("rootfs_data (0x750000-0x7F0000) is not erased")
+    if rb[FACTORY_OFF:TOTAL]!=orig8m[FACTORY_OFF:TOTAL]: issues.append("factory block (0x7F0000) differs from the backup")
     if issues:
         print("[verify] FAILED:"); [print("   - "+x) for x in issues]; return False
     print("[verify] ALL GOOD: U-Boot preserved, env new (CRC OK), kernel+rootfs match, rootfs_data erased")
@@ -414,10 +425,12 @@ def print_uart_recipe(mac):
     print("saveenv")
     print("tftp 0xa1000000 uImage.fh8856v200; sf probe 0; sf erase 0x50000 0x200000; sf write 0xa1000000 0x50000 ${filesize}")
     print("tftp 0xa1000000 rootfs.squashfs.fh8856v200; sf erase 0x250000 0x500000; sf write 0xa1000000 0x250000 ${filesize}")
-    print("sf erase 0x750000 0xb0000      # rootfs_data")
+    print("sf erase 0x750000 0xa0000      # rootfs_data ONLY -- never the factory block at 0x7F0000")
     print("reset")
-    print("# NEVER erase below 0x50000 (U-Boot code + env). Recovery: Ctrl-C during the bootcmd")
-    print("# 'sleep %d' (OpenIPC bootcmd has no bootupdate), then repeat the tftp/sf lines."%BOOT_SLEEP)
+    print("# NEVER erase below 0x50000 (U-Boot code + env). Recovery over UART: Ctrl-C during the")
+    print("# bootcmd's bootupdate or 'sleep %d', then repeat the tftp/sf lines. Recovery WITHOUT UART:"%BOOT_SLEEP)
+    print("# bootcmd keeps `bootupdate` -> run tools/fh_bootupdate.py flash ... on a PC in the same")
+    print("# L2 segment and power-cycle the camera.")
     print("-"*74)
     print("AFTER THE FIRST OpenIPC BOOT (ssh root@<ip>): let OpenIPC READ the vendor env, so check_mac")
     print("picks up the ethaddr set above (its env auto-search cannot find a 4 KiB env). Read-only:")

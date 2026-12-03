@@ -76,8 +76,14 @@ are in each board folder:
 
 | Board | SoC | Sensor | Kernel | OpenIPC target | Status | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| **PB1** (IF56N) | FH8852 / FH8856 **V100** | GC4653 | 3.0.8 | `fh8856v100-nor-lite` | **works** | [pb1/OPENIPC_PORT.md](pb1/OPENIPC_PORT.md) |
-| **PB4** | FH8856 **V200** | GC4653 | 4.9.129 | `fh8856v200-nor-lite` | build exists, **not yet run on HW** | [pb4/OPENIPC_PORT.md](pb4/OPENIPC_PORT.md) |
+| **PB1** (IF56N) | FH8852 / FH8856 **V100** | GC4653 | 3.0.8 | `fh8856v100-nor-lite` | **works**, network install without UART | [pb1/README.md](pb1/README.md), [pb1/OPENIPC_PORT.md](pb1/OPENIPC_PORT.md) |
+| **PB4** | FH8856 **V200** | GC4653 | 4.9.129 | `fh8856v200-nor-lite` | userland proven from RAM; flash via U-Boot (UART) or `bootupdate` (network), boot from flash not yet run | [pb4/OPENIPC_PORT.md](pb4/OPENIPC_PORT.md) |
+
+Migration scripts: [pb1/flash_openipc_pb1.py](pb1/flash_openipc_pb1.py) (network flash, proven),
+[pb4/flash_openipc_pb4_v200.py](pb4/flash_openipc_pb4_v200.py) (dry run + U-Boot recipe). Both keep the
+vendor U-Boot with `bootcmd=bootupdate; sleep 3; …`. [tools/fh_bootupdate.py](tools/fh_bootupdate.py)
+talks to the vendor U-Boot's network flasher (UDP 10088) for UART-free recovery; see
+"Network flashing without UART" in `pb4/OPENIPC_PORT.md`.
 
 Key finding: OpenIPC/firmware already ships both Fullhan targets, including the V200 drivers
 (`xbus_rpc.ko`, the `rtthread_arc_FH885xV200.bin` ARC firmware) and the GC4653 sensor lib/params.
