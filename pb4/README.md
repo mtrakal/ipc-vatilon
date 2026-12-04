@@ -29,17 +29,22 @@ root:ipc@hs66
 [OPENIPC_PORT.md → How to install OpenIPC on a PB4](OPENIPC_PORT.md#how-to-install-openipc-on-a-pb4-current-procedure-2026-12-04).**
 Board facts (flash layout, env, GPIO, sensor, findings) are in [OPENIPC_PORT.md](OPENIPC_PORT.md).
 
-Not run end to end on a PB4 yet:
-- the OpenIPC userland runs on the PB4 (RAM test);
-- the network flasher works on a PB1 (no-op transfer passed);
-- OpenIPC booting from flash on a PB4 is still unproven.
+**✅ Done end to end on a PB4** (10.2.1.251, 2026-12-04):
+- OpenIPC was installed over the network through the vendor U-Boot's `bootupdate`; no UART, nothing
+  opened;
+- it boots from flash and the image streams;
+- the vendor U-Boot and the factory block are untouched, and `bootupdate` recovery stays available;
+- after the `/etc/fw_env.config` step and a reboot, the original MAC and IP are back.
+
+It is one unit so far: run the no-op test (step 3) on every camera first.
 
 **You need:**
 - a PC with **Python 3** in the **same L2 segment** as the camera (the vendor U-Boot's network flasher
   uses a limited broadcast, UDP 10088);
 - **ncat** (Nmap) for the backup;
-- `openipc.fh8856v200-nor-lite.tgz` (OpenIPC release `latest`), and from its rootfs `flashcp`,
-  `fw_printenv` and `libc.so`;
+- `openipc.fh8856v200-nor-lite.tgz` (OpenIPC release `latest`), and from its rootfs `bin/busybox`
+  (save it as **`flashcp`**: `usr/sbin/flashcp` is only a symlink to busybox), `usr/sbin/fw_printenv`
+  and `lib/libc.so`;
 - a way to power-cycle the camera (PoE).
 
 UART is optional.

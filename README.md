@@ -77,7 +77,7 @@ are in each board folder:
 | Board | SoC | Sensor | Kernel | OpenIPC target | Status | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | **PB1** (IF56N) | FH8852 / FH8856 **V100** | GC4653 | 3.0.8 | `fh8856v100-nor-lite` | **works**, network install without UART | [pb1/README.md](pb1/README.md), [pb1/OPENIPC_PORT.md](pb1/OPENIPC_PORT.md) |
-| **PB4** | FH8856 **V200** | GC4653 | 4.9.129 | `fh8856v200-nor-lite` | userland proven from RAM; flash via U-Boot (UART) or `bootupdate` (network), boot from flash not yet run | [pb4/OPENIPC_PORT.md](pb4/OPENIPC_PORT.md) |
+| **PB4** | FH8856 **V200** | GC4653 | 4.9.129 | `fh8856v200-nor-lite` | **works**: network install without UART via the vendor U-Boot's `bootupdate` (first unit flashed 2026-12-04) | [pb4/README.md](pb4/README.md), [pb4/OPENIPC_PORT.md](pb4/OPENIPC_PORT.md) |
 
 Migration scripts: [pb1/flash_openipc_pb1.py](pb1/flash_openipc_pb1.py) (network flash, proven),
 [pb4/flash_openipc_pb4_v200.py](pb4/flash_openipc_pb4_v200.py) (dry run + U-Boot recipe). Both keep the

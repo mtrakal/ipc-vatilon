@@ -31,14 +31,11 @@ section); what a flashed install still needs is the boot path and the GPIO lamp 
 
 ## How to install OpenIPC on a PB4 (current procedure, 2026-12-04)
 
-> **Status:** each step is checked, but the whole procedure has **not yet been run end to end on a
-> PB4**. Verified so far:
-> - the OpenIPC userland runs on a PB4 (RAM test);
-> - the `bootupdate` network flasher works on a **PB1** (broadcasts plus a full no-op transfer);
-> - the PB4's vendor U-Boot has the same `bootupdate` code (disassembly).
->
-> Not yet run on a PB4: `bootupdate`, a transfer that really changes blocks, and OpenIPC booting
-> from flash. **Do step 3 (the no-op test) before anything that writes.**
+> **Status: DONE end to end on a PB4** (10.2.1.251, 2026-12-04): OpenIPC was installed over the
+> network without UART, it boots from flash, and the original MAC and IP were restored. See
+> [the result](#-first-flashed-pb4-openipc-installed-over-the-network-no-uart-1021251-2026-12-04).
+> It is one unit so far. **Still do step 3 (the no-op test) on each unit before anything that
+> writes.**
 
 The plan keeps the **vendor U-Boot**: it is never rewritten, and it is the recovery path.
 OpenIPC's kernel and rootfs, plus a new env, are written by the vendor U-Boot's own network
@@ -53,14 +50,46 @@ UART is needed. (The UART/TFTP alternative is at the end.)
 | [`tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) | Network flasher (`listen`, `flash`, `build-pb4`), standard library only |
 | [`pb4/flash_openipc_pb4_v200.py`](flash_openipc_pb4_v200.py) + **ncat** (Nmap) on the PC | Dry run: a verified 8 MB backup over the stock telnet, an env read test, the vendor MAC, and the UART recipe. It never writes |
 | `openipc.fh8856v200-nor-lite.tgz` from OpenIPC/firmware release `latest` | `uImage.fh8856v200`, `rootfs.squashfs.fh8856v200` |
-| From that rootfs (open the squashfs, e.g. with 7-Zip or `unsquashfs`) | `usr/sbin/flashcp`, `usr/sbin/fw_printenv`, `lib/libc.so` (musl loader), all in the same `--openipc-dir` as the two images |
+| From that rootfs (open the squashfs, e.g. with 7-Zip or `unsquashfs`) | **`bin/busybox` saved as `flashcp`**, `usr/sbin/fw_printenv`, `lib/libc.so` (musl loader), all in the same `--openipc-dir`. See the note below the table as the two images |
 | Stock telnet `:2360`, `root` / `ipc@hs66` | The dry run reads the flash through it |
 | A way to **power-cycle** the camera (PoE switch port, injector) | Needed once after each `bootupdate` transfer that changes the env |
 | *(optional)* UART adapter + the board's UART pads | Second line of recovery; UART pads on the PB4 not yet documented |
 | *(optional)* SPI programmer (CH341A + SOIC8 clip) | Only if the bootloader itself is ever damaged; this procedure does not touch it |
 
-Placeholders below: `<ip>` is the camera, `<bcast>` is the subnet broadcast of the camera's LAN
-(e.g. `10.2.1.255`), and `<bk>` is a backup folder **per camera**.
+`flashcp` and `ld-musl-arm.so.1` in the rootfs are **symlinks**: `usr/sbin/flashcp` → `/bin/busybox`, and `lib/ld-musl-arm.so.1` → `libc.so`. Extracted on Windows they become empty files, so copy **`bin/busybox` and save it as `flashcp`**. Busybox picks the applet from the file name; the scripts also link `/tmp/watchdog` to it for the watchdog applet. `usr/sbin/fw_printenv` and `lib/libc.so` are real files.
+
+**`--openipc-dir` layout** (one flat folder, exactly these names; the same layout is in the script header):
+```
+<openipc-dir>/
+  uImage.fh8856v200            <- from openipc.fh8856v200-nor-lite.tgz (.md5sum files may stay)
+  rootfs.squashfs.fh8856v200   <- from openipc.fh8856v200-nor-lite.tgz
+  flashcp                      <- rootfs bin/busybox, renamed
+  fw_printenv                  <- rootfs usr/sbin/fw_printenv
+  libc.so                      <- rootfs lib/libc.so
+  fw_env.config                (written by the script)
+```
+Prepare it on Windows (`tar` is built in, 7-Zip reads squashfs). Tested; the result is
+byte-identical to the files used so far:
+```powershell
+tar -xzf openipc.fh8856v200-nor-lite.tgz -C <openipc-dir>
+& "C:\Program Files\7-Zip\7z.exe" e <openipc-dir>\rootfs.squashfs.fh8856v200 -o<openipc-dir> bin/busybox usr/sbin/fw_printenv lib/libc.so
+Rename-Item <openipc-dir>\busybox flashcp
+```
+On Linux: `tar -xzf … -C D; unsquashfs -d R D/rootfs.squashfs.fh8856v200; cp R/bin/busybox D/flashcp;
+cp R/usr/sbin/fw_printenv R/lib/libc.so D/`.
+
+**`--backup-dir` output** (one folder per camera; keep it):
+- `flash_8M.bin`: the full flash, read twice and compared;
+- `mtd0.bin` … `mtd5.bin`: the vendor partitions;
+- `vendor_mac.txt`;
+- `stage/mtdN_new.bin`: the built slices.
+
+Placeholders below: `<ip>` is the camera, `<bk>` is a backup folder **per camera**, and
+`<bcast>` is the **subnet broadcast address of the camera's LAN** (`--camera-broadcast`): for a
+camera at `10.2.1.251` with mask `255.255.255.0` it is `10.2.1.255`; with `/16` it would be
+`10.2.255.255`. Find the mask with `ipconfig` on the PC in that LAN. It is neither the camera's IP
+nor the PC's: in U-Boot the camera has no IP (it sends from `0.0.0.0`) and accepts any destination,
+and the subnet broadcast makes Windows send through the network card of that LAN.
 
 ### 1. Dry run: verified backup (writes nothing)
 
@@ -91,11 +120,17 @@ The stock `bootcmd` already starts with `bootupdate`, and the stock flash has th
 Start the tool, then reboot the camera:
 
 ```powershell
-py -3 tools\fh_bootupdate.py flash --image <bk>\flash_8M.bin --current <bk>\flash_8M.bin --size 0x10000 --camera-ip <bcast>
+py -3 tools\fh_bootupdate.py flash --image <bk>\flash_8M.bin --current <bk>\flash_8M.bin --size 0x10000 --camera-broadcast <bcast>
 ```
 This sends the first 64 KiB, identical to the flash. Expected:
 `start → ready → 64/64 → finish → program 100% → DONE`, then the camera boots the stock firmware
 as usual. **Only when this passes do you know that network recovery works on this PB4.**
+
+**Passed on the PB4 10.2.1.251 (2026-12-04)**, from a PC in the same /24 with `--camera-broadcast 10.2.1.255`:
+- the camera sent its `try` from `0.0.0.0` with `product='PB'` and its factory MAC `f6:80:00:06:84:a3`;
+- the transfer ran: start → ready → 64/64 blocks in 6.7 s → CRC `28da60ab` accepted → program 100 % → DONE;
+- the camera then booted the stock firmware (`ipcam` running);
+- mtd0 (U-Boot + env) was byte-identical to the stock dump afterwards.
 
 ### 4. Build the OpenIPC image
 
@@ -116,11 +151,12 @@ with.
 Start the tool, then reboot the camera:
 
 ```powershell
-py -3 tools\fh_bootupdate.py flash --image <bk>\pb4_openipc.bin --current <bk>\flash_8M.bin --allow-env-block --camera-ip <bcast>
+py -3 tools\fh_bootupdate.py flash --image <bk>\pb4_openipc.bin --current <bk>\flash_8M.bin --allow-env-block --camera-broadcast <bcast>
 ```
 - The tool prints how many 64 KiB blocks change and asks you to type `FLASH`.
 - It refuses an image that would touch the U-Boot code, or would drop the factory block.
-- About 30 s for the data, then the camera compares, erases and writes. **Do not cut power until
+- The data takes from about 30 s to a few minutes; on the first PB4 it took 704 s, because the
+  camera acks each 1 KiB block. Then the camera compares, erases and writes. **Do not cut power until
   `DONE`.** The env block 0x40000–0x4FFFF also holds the end of the U-Boot code, and a power loss
   during its ~1 s write would need the SPI programmer.
 - **After `DONE`, power-cycle the camera once.** The running U-Boot still has the old env in RAM, so
@@ -128,15 +164,30 @@ py -3 tools\fh_bootupdate.py flash --image <bk>\pb4_openipc.bin --current <bk>\f
 
 ### 6. First boot and checks
 
-OpenIPC takes DHCP (the same lease if `ethaddr` was set). Then log in: `ssh root@<ip>`, default
-password `12345`, and **change it** (web UI `/setup.html` or `passwd`). Run:
+OpenIPC takes DHCP. **On the first boot it has a different MAC, and so another IP**:
+- OpenIPC cannot read the vendor env yet, so `check_mac` generates a `02:…` address and stores it
+  in `/etc/ethaddr`;
+- find the camera in the DHCP leases, or scan for SSH (`dropbear`).
+
+Log in with `ssh root@<ip>` (default password `12345`) and **change the password** in the web UI
+(`/setup.html`) or with `passwd`. Then create the read-only env config and reboot. After that,
+`check_mac` takes `ethaddr` from the env (it wins over `/etc/ethaddr`) and the camera comes back
+with its original MAC and IP:
+
+```sh
+echo '/dev/mtd1 0xF000 0x1000 0x1000' > /etc/fw_env.config
+fw_printenv ethaddr             # the vendor MAC
+reboot
+```
+
+Checks:
 
 ```sh
 dmesg | grep cmdlinepart        # "... partitions found on MTD device spi0.0"
 cat /proc/mtd                   # boot, env, kernel, rootfs, rootfs_data, factory
 cat /proc/cmdline               # mem=36M ... 640k(rootfs_data),64k(factory)
-echo '/dev/mtd1 0xF000 0x1000 0x1000' > /etc/fw_env.config   # READ-only access to the vendor env
-fw_printenv bootcmd ethaddr     # bootupdate; sleep 3; ...  /  the vendor MAC
+cat /sys/class/net/eth0/address # the vendor MAC (after the reboot)
+fw_printenv bootcmd             # bootupdate; sleep 3; ...
 dd if=/dev/mtd5 bs=4096 skip=15 count=1 2>/dev/null | hexdump -n4 -e '1/4 "%08x\n"'   # 12345678
 ```
 **Never** point `fw_env.config` at `/dev/mtd1 0x0 0x10000`: that block holds the end of the U-Boot
@@ -154,7 +205,7 @@ U-Boot and the env are intact, so `bootupdate` still runs at every power-on. Sta
 power-cycle the camera:
 
 ```powershell
-py -3 tools\fh_bootupdate.py flash --image <bk>\flash_8M.bin --current <bk>\pb4_openipc.bin --allow-env-block --camera-ip <bcast>
+py -3 tools\fh_bootupdate.py flash --image <bk>\flash_8M.bin --current <bk>\pb4_openipc.bin --allow-env-block --camera-broadcast <bcast>
 ```
 - `--image` is the stock backup.
 - `--current` is **what is in flash now** (the image from step 4). Only blocks below 0x50000 are
@@ -181,6 +232,35 @@ The dry run prints a recipe for the `U-Boot>` prompt: press Ctrl-C repeatedly fr
 `setenv`/`saveenv`, `tftp` and `sf write`. It writes the same layout, including
 `bootcmd=bootupdate; sleep 3; …`, and erases only `rootfs_data` (`sf erase 0x750000 0xa0000`).
 Afterwards do step 6.
+
+## ✅ FIRST FLASHED PB4: OpenIPC installed over the network, no UART (10.2.1.251, 2026-12-04)
+
+The whole procedure below ran end to end on a stock PB4 (FH8856V200, BY25Q64AS, GC4653, stock
+V1.14.10). The vendor U-Boot was kept and nothing was soldered or opened. The PC was on the same /24
+and ran `tools/fh_bootupdate.py`.
+
+| Step | Result |
+| --- | --- |
+| 1. Dry run | verified 8 MB backup, vendor MAC `f6:80:00:06:84:a3` |
+| 3. No-op `bootupdate` test | start → ready → 64/64 → CRC OK → program 100 % → DONE; stock booted on, mtd0 unchanged |
+| 4. `build-pb4` | env at 0x4F000: `mem=36M`, `mtdparts=spi0.0:…,640k(rootfs_data),64k(factory)`, `bootcmd=bootupdate; sleep 3; …`, `ethaddr` |
+| 5. `flash --allow-env-block` | `123 of 128` blocks changed (0x40000 env block + 0x50000–0x7E0000; U-Boot code and the factory block untouched). 8192 × 1 KiB blocks sent in 704 s on that PC (the camera acks each block). CRC `d9a7fc9c` accepted, programming 1 % → 100 %, **DONE** |
+| power cycle | **OpenIPC booted from flash**, image streaming, web UI up |
+| first boot | DHCP gave a new IP (10.2.1.169): `check_mac` could not read the env yet, generated `02:28:87:db:d8:27` and stored it in `/etc/ethaddr` |
+| 6. `/etc/fw_env.config` (`/dev/mtd1 0xF000 0x1000 0x1000`) + reboot | `fw_printenv ethaddr` = `F6:80:00:06:84:A3`, which `check_mac` prefers over `/etc/ethaddr`. **Original MAC and IP (10.2.1.251) back** |
+
+Checked on the running OpenIPC:
+- `6 cmdlinepart partitions found on MTD device spi0.0`, so the OpenIPC kernel also names the flash
+  `spi0.0`;
+- `/proc/mtd`: `boot`, `env`, `kernel`, `rootfs`, `rootfs_data` (640 KiB, overlay 204 KiB used),
+  `factory`;
+- `/proc/cmdline` matches the env;
+- VMM zone `0xA2400000`, 64 MiB (#2821 sizing from `mem=36M` on 1024 Mbit);
+- `found fh internel phy`;
+- majestic running;
+- **mtd5 `factory` byte-identical to the stock factory block** (magic `0x12345678`, factory MAC at
+  +0x0C);
+- `bootcmd=bootupdate; sleep 3; …`, so **`bootupdate` network recovery stays available**.
 
 ## ✅ VERIFIED on live hardware — the OpenIPC userland runs this camera (RAM test, no flash)
 
@@ -209,8 +289,8 @@ Binary evidence behind it (OpenIPC `latest` build vs this camera's stock dump):
 - ARC co-processor firmware `rtthread_arc_FH885xV200.bin`: **byte-identical** (md5 `66798f5abd62`).
 
 **Conclusion:** the OpenIPC V200 userland (drivers, ARC firmware, ISP/VPU/encoder, GC4653, RTSP) is
-**proven to work on this hardware**. A flashed install still needs only the **boot path** (mtdparts /
-bootargs / U-Boot) and the **GPIO lamp map** — not the camera pipeline.
+**proven to work on this hardware**. The boot path has since been proven too: see the flashed
+install above. What is still open is the **GPIO/PWM lamp map**.
 
 Install notes learned from the RAM test: majestic needs `/etc/ssl/certs/ca-certificates.crt` (SSL
 init is fatal without it) and the `gc4653_mipi_*attr.hex` under `/etc/sensors/`; both ship in the
@@ -422,7 +502,9 @@ So the MAC depends on OpenIPC being able to **read** the env:
   OpenIPC/firmware#3002 (2026-11-29), `10:20:30:40:50:60` counts as a placeholder: a camera on it
   gets a stable, unique `02:` address, logged by `check_mac`. So there is **no MAC collision**
   between PB4s, but the camera gets a different MAC, and so a new DHCP lease. (Shown on a PB1:
-  `10:20:30:40:50:60` before #3002, then `02:26:C8:…`.) Not yet run on a PB4.
+  `10:20:30:40:50:60` before #3002, then `02:26:C8:…`.) **Seen on the PB4:** its first boot got
+  `02:28:87:db:d8:27` (stored in `/etc/ethaddr`); after the config above and a reboot it was back on
+  the vendor MAC.
 - **OpenIPC U-Boot** (see below). The env is a normal 64 KiB block, so `fw_setenv ethaddr <mac>`
   from Linux works, as on the PB1.
 
@@ -434,8 +516,7 @@ So the MAC depends on OpenIPC being able to **read** the env:
    whether GPIO2/3/26/39/40 do anything, and get PWM lamp support into majestic.
 3. ~~Verify the build brings up the GC4653~~ — **DONE on live HW (RAM test, see the VERIFIED
    section):** majestic auto-detects `gc4653_i2c` at 2560×1440@25 with the full ISP/VPU/encoder and
-   RTSP on :554. A flashed kernel+rootfs boot from flash is still worth a smoke test, but the
-   userland/pipeline is proven.
+   RTSP on :554. **Boot from flash: DONE too** (2026-12-04, see the flashed-install result).
 4. mtdparts for OpenIPC: `spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)`,
    64 KiB-aligned. The `mtdparts=<id>:` prefix must equal the MTD **master name** the kernel gives
    the flash. If it does not match, cmdlinepart ignores the whole string, and the kernel falls back
@@ -454,8 +535,8 @@ So the MAC depends on OpenIPC being able to **read** the env:
      `spi0.0`. With `spi_flash` that kernel ignored `mtdparts=` and panicked on root, so the OpenIPC
      U-Boot defaults `mtdids` to `spi0.0` on V200. In majestic#354 an FH8852V200 running the OpenIPC
      kernel boots with `mtdparts=spi0.0:256k(u-boot),64k(env),…`.
-   - Still check `dmesg | grep cmdlinepart` on the first PB4 boot. If it is wrong, `panic=20`
-     reboot-loops; recover over UART.
+   - **Confirmed on the flashed PB4 (2026-12-04):** `6 cmdlinepart partitions found on MTD device
+     spi0.0` with the OpenIPC kernel.
 5. **Day/night SADC channel** identification (above) for the OpenIPC night-mode config.
 6. U-Boot recovery: V200 vendor U-Boot is **2010.06** and has `sleep`, so the `sleep 3;` bootcmd
    prefix + Ctrl-C reaches the prompt over UART. **Getting to the prompt on stock:** on the PB1 (same
@@ -521,8 +602,10 @@ Reverse-engineered on 2026-12-03 from the vendor U-Boot 2010.06 in our mtd0 (ide
 on, and a full **no-op transfer** completed with `tools/fh_bootupdate.py flash`: the first 64 KiB,
 identical to the flash. The camera answered start → ready → 64 acked blocks → CRC accepted →
 programming 100 % → done, then booted OpenIPC normally. The boot partition was byte-identical
-afterwards. A transfer that really changes blocks has not been run on hardware yet. The PB4 uses
-the same code (struct offsets aside), but that U-Boot has not been tested live.
+afterwards. **The same no-op test also passed on a PB4** (10.2.1.251, 2026-12-04): stock firmware
+booted on, and mtd0 was unchanged. **A real transfer has run too: the OpenIPC install on that PB4**
+(8 MB image, 123 blocks written including the env block, CRC accepted, done), after which OpenIPC
+booted from flash. See the flashed-install result above.
 
 The stock `bootcmd` starts with `bootupdate`, the command "update firmware from network or sd
 card". The network part:
@@ -630,13 +713,14 @@ majestic ran, and IP and MAC were unchanged.
 # 1) passive: see the camera's broadcast at boot (answers nothing), then `reboot` the camera
 py -3 tools\fh_bootupdate.py listen --bind <PC IP in the camera LAN>
 # 2) no-op end-to-end test: first 64 KiB, identical to the flash -> CRC ok, nothing written
-py -3 tools\fh_bootupdate.py flash --image <fresh dump> --current <fresh dump> --size 0x10000 --camera-ip <LAN broadcast, e.g. 10.0.1.255>
+py -3 tools\fh_bootupdate.py flash --image <fresh dump> --current <fresh dump> --size 0x10000 --camera-broadcast <subnet broadcast, e.g. 10.0.1.255>
 # 3) OpenIPC image with the env rewritten (vendor U-Boot kept) and its transfer
 py -3 tools\fh_bootupdate.py build-pb4 --backup <fresh dump> --uimage uImage.fh8856v200 --rootfs rootfs.squashfs.fh8856v200 --mac <mac.conf> --out pb4_openipc.bin
 py -3 tools\fh_bootupdate.py flash --image pb4_openipc.bin --current <fresh dump> --allow-env-block --bind <PC IP>
 ```
-On a PC with several network cards, `--camera-ip <the LAN's subnet broadcast>` makes the replies
-leave through the right card. The camera, with source IP 0.0.0.0, accepts any destination IP.
+`--camera-broadcast` is the **subnet broadcast address of the camera's LAN** (e.g. camera
+`10.2.1.251/24` → `10.2.1.255`). On a PC with several network cards it makes the replies leave
+through the right card. The camera, with source IP 0.0.0.0, accepts any destination IP.
 `flash` refuses an image whose blocks below 0x50000 differ from `--current`, except the env block
 when `--allow-env-block` is given. `--current` must be a **fresh** dump: an old one would roll the
 vendor jffs2 `custom`/`config` blocks back. In the simulator a full 8 MB image took ~26 s at 1 KiB
@@ -689,12 +773,14 @@ differs is listed in the script header:
 image, an upload of the OpenIPC tools and an env **read** test, the vendor MAC, and then the printed
 **U-Boot/TFTP recipe**. `--execute` is refused, because Linux `fw_setenv` cannot write the env (see
 above). The camera would get the new kernel with the old bootargs/bootcmd. The OpenIPC V200
-**userland is proven on hardware** (RAM test). The **boot from flash is unverified**.
+**userland is proven on hardware** (RAM test), and a full network install **booted from flash on a PB4**
+(2026-12-04).
 
 Get the image (OpenIPC/firmware release `latest`):
 `openipc.fh8856v200-nor-lite.tgz` → extract `uImage.fh8856v200` + `rootfs.squashfs.fh8856v200`;
-from that build's rootfs also take `flashcp`, `libc.so` (musl loader), `fw_printenv` into the same
-`--openipc-dir`.
+from that build's rootfs also put `bin/busybox` (saved as `flashcp`), `lib/libc.so` (musl loader)
+and `usr/sbin/fw_printenv` into the same `--openipc-dir`. In the rootfs, `usr/sbin/flashcp` is only a
+symlink to busybox.
 
 ```powershell
 # DRY RUN: recon + verified backup + build + env read test + prints the U-Boot/TFTP recipe (writes nothing)

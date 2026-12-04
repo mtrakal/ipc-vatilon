@@ -46,7 +46,7 @@ def main():
     ap.add_argument("--openipc-dir", required=True)
     ap.add_argument("--ncat", default=r"C:\Program Files (x86)\Nmap\ncat")
     a = ap.parse_args()
-    F.NCAT = a.ncat
+    F.NCAT = F.find_ncat(a.ncat)
 
     fails = []
     def check(label, cond):

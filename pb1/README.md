@@ -26,8 +26,28 @@ contain each camera's own configuration and factory data.
 ## Quick start (stock PB1 → OpenIPC, no UART)
 
 1. Get `openipc.fh8856v100-nor-lite.tgz` (OpenIPC/firmware release `latest`). Into one folder
-   (`--openipc-dir`), put `uImage.fh8856v100` and `rootfs.squashfs.fh8856v100`, plus `flashcp`,
-   `fw_printenv` and `libc.so` (the musl loader) from that rootfs. Install `ncat` (Nmap) on the PC.
+   (`--openipc-dir`), put `uImage.fh8856v100` and `rootfs.squashfs.fh8856v100`, plus from that rootfs
+   **`bin/busybox` saved as `flashcp`**, `usr/sbin/fw_printenv` and `lib/libc.so` (the musl loader).
+   In the rootfs, `usr/sbin/flashcp` is only a symlink to busybox; extracted on Windows it becomes an
+   empty file. Busybox picks the applet from the file name. Install `ncat` (Nmap) on the PC.
+   The layout (also in the script header):
+   ```
+   <dir>/
+     uImage.fh8856v100            <- from the tgz (.md5sum files may stay)
+     rootfs.squashfs.fh8856v100   <- from the tgz
+     flashcp                      <- rootfs bin/busybox, renamed
+     fw_printenv                  <- rootfs usr/sbin/fw_printenv
+     libc.so                      <- rootfs lib/libc.so
+     fw_env.config                (written by the script)
+   ```
+   On Windows (`tar` is built in, 7-Zip reads squashfs):
+   ```powershell
+   tar -xzf openipc.fh8856v100-nor-lite.tgz -C <dir>
+   & "C:\Program Files\7-Zip\7z.exe" e <dir>\rootfs.squashfs.fh8856v100 -o<dir> bin/busybox usr/sbin/fw_printenv lib/libc.so
+   Rename-Item <dir>\busybox flashcp
+   ```
+   On Linux: `unsquashfs` the rootfs and copy the same three files, renaming `bin/busybox` to
+   `flashcp`.
 2. Dry run (writes nothing; makes a verified 8 MB backup and stages the image):
    ```powershell
    py -3 pb1\flash_openipc_pb1.py --ip <camera-ip> --openipc-dir <dir> --backup-dir <backup-dir>
@@ -183,7 +203,8 @@ network rollback is possible up until then).
 **Rollback** = `flashcp` the original mtd1–mtd5 from the backup + `fw_setenv` back to the original
 bootargs/bootcmd + verify → optionally reboot into the vendor FW.
 
-**Tools in `openipc/`** (extracted from the OpenIPC rootfs, all ARMv6KZ+musl): `flashcp`,
+**Tools in `openipc/`** (extracted from the OpenIPC rootfs, all ARMv6KZ+musl): `flashcp` (= the
+rootfs's `bin/busybox`; `usr/sbin/flashcp` is a symlink to it),
 `fw_printenv`, `libc.so` (loader), `uImage.fh8856v100`, `rootfs.squashfs.fh8856v100`.
 
 **Literal env written to the camera (vendor U-Boot has no OpenIPC variables):**

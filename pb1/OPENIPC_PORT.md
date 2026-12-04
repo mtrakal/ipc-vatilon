@@ -129,7 +129,7 @@ PB1 specifics:
   4. A reboot: the listener received **3× `try`** (`product='IF56N'`, MAC `f6:3a:80:15:e5:84`), and OpenIPC
      came up normally.
 - **No-op transfer test (2026-12-04), PASSED.** `tools/fh_bootupdate.py flash` sent the first
-  64 KiB of a fresh boot-partition dump (`--size 0x10000 --camera-ip 10.0.1.255`), then the
+  64 KiB of a fresh boot-partition dump (`--size 0x10000 --camera-broadcast 10.0.1.255`, the subnet broadcast of the camera's /24), then the
   camera was rebooted. Full protocol: start, ready, 64/64 blocks acked, CRC OK, programming
   100 %, done. OpenIPC then booted. The flash was unchanged: identical blocks are skipped.
 

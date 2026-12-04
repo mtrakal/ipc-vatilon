@@ -158,7 +158,7 @@ def cmd_flash(a):
             sys.exit("aborted")
 
     s = open_sock(a.bind)
-    dst_ip = a.camera_ip or BCAST
+    dst_ip = a.camera_broadcast or BCAST
     print("[wait] waiting up to %d s for a 'try' broadcast -- reboot the camera now (telnet: reboot)" % a.timeout)
     end = time.time() + a.timeout
     cam = None
@@ -301,6 +301,8 @@ def cmd_build_pb4(a):
     if out[PRODUCT_INFO:PRODUCT_INFO + 4] != PI_MAGIC:
         print("[build] WARNING: the backup has no product info at %#x -- bootupdate will not work" % PRODUCT_INFO)
     assert out[0:PB4_ENV_OFF] == flash[0:PB4_ENV_OFF]
+    if os.path.dirname(a.out):
+        os.makedirs(os.path.dirname(a.out), exist_ok=True)
     open(a.out, "wb").write(out)
     print("[build] %s written (8 MB). env at 0x4F000:" % a.out)
     for k, v in env_parse(bytes(out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE])):
@@ -326,7 +328,8 @@ def main():
     p.add_argument("--block", type=int, default=1024, help="payload per data packet (divides 64 KiB, <= 1024 is safe)")
     p.add_argument("--bind", default="")
     p.add_argument("--mac", help="only answer the camera with this MAC (from `listen`)")
-    p.add_argument("--camera-ip", help="send to this IP instead of 255.255.255.255; on a multi-NIC PC use the LAN's subnet broadcast (e.g. 10.0.1.255) so the replies leave via the right card")
+    p.add_argument("--camera-broadcast", "--camera-ip", dest="camera_broadcast", metavar="BCAST",
+                   help="SUBNET BROADCAST address of the camera's LAN, where the replies to the camera go (e.g. camera 10.2.1.251 with mask 255.255.255.0 -> 10.2.1.255). The camera has no IP while in U-Boot (it sends from 0.0.0.0) and accepts any destination, so this is not the camera's or the PC's IP. Default 255.255.255.255, which on a PC with several network cards may leave through the wrong one")
     p.add_argument("--server-ip", help="value for the camera's serverip (default 0.0.0.0, unused)")
     p.add_argument("--reply-ip", help="where the camera sends to (default 255.255.255.255)")
     p.add_argument("--timeout", type=int, default=180, help="seconds to wait for the camera's try")

@@ -24,9 +24,28 @@
 #   - env written literally (vendor U-Boot has no OpenIPC env variables) — the
 #     values are the OpenIPC defaults.
 #
-#  PC requirements: python3, ncat (Nmap). In --openipc-dir: uImage.fh8856v100,
-#  rootfs.squashfs.fh8856v100, flashcp, fw_printenv, libc.so (extracted from the
-#  OpenIPC rootfs).
+#  PC requirements: python3, ncat (Nmap) -- and these files.
+#
+#  --openipc-dir LAYOUT (one flat folder; the script reads these exact names):
+#    <openipc-dir>/
+#      uImage.fh8856v100             <- from openipc.fh8856v100-nor-lite.tgz (OpenIPC/firmware
+#      rootfs.squashfs.fh8856v100    <-   release "latest"); the .md5sum files may stay
+#      flashcp                       <- rootfs bin/busybox, RENAMED to flashcp
+#                                       (rootfs usr/sbin/flashcp is only a symlink to
+#                                       busybox; busybox picks the applet from its name)
+#      fw_printenv                   <- rootfs usr/sbin/fw_printenv (fw_setenv = same binary)
+#      libc.so                       <- rootfs lib/libc.so (musl; also the ELF loader)
+#      fw_env.config                 (written by the script itself)
+#  Prepare it (Windows: tar is built in, 7-Zip reads squashfs):
+#    tar -xzf openipc.fh8856v100-nor-lite.tgz -C <openipc-dir>
+#    "C:\Program Files\7-Zip\7z.exe" e <openipc-dir>\rootfs.squashfs.fh8856v100 -o<openipc-dir> bin/busybox usr/sbin/fw_printenv lib/libc.so
+#    ren <openipc-dir>\busybox flashcp
+#  (Linux: tar -xzf ... -C D; unsquashfs -d R D/rootfs.squashfs.fh8856v100;
+#   cp R/bin/busybox D/flashcp; cp R/usr/sbin/fw_printenv R/lib/libc.so D/)
+#
+#  --backup-dir OUTPUT (per camera -- keep it, it is the only copy of its factory data):
+#    flash_8M.bin (full 8 MB, read twice + compared), mtd0.bin..mtd5.bin (vendor
+#    partitions), vendor_mac.txt (MAC from mac.conf), stage/mtdN_new.bin (built slices)
 #
 #  Usage:
 #    python flash_openipc_pb1.py --ip 10.0.1.77 --openipc-dir ./openipc --backup-dir ./bk_10.0.1.77
@@ -35,7 +54,7 @@
 #    ... --execute --auto    -> non-interactive: verify OK -> reboot into OpenIPC;
 #                               verify fail / exception -> rollback to vendor + reboot
 # =============================================================================
-import argparse, os, socket, subprocess, sys, time, hashlib, binascii, struct
+import argparse, os, shutil, socket, subprocess, sys, time, hashlib, binascii, struct
 
 TELNET_PORT = 2360
 USER, PWD = b"root", b"ipc@hs66"
@@ -124,6 +143,17 @@ class Cam:
 
 # ---------------- ncat ----------------
 def _ncat(a,**k): return subprocess.run([NCAT]+a,**k)
+def find_ncat(path):
+    # ncat (from Nmap) moves the dumps/images between the PC and the camera. Accept the
+    # given path with or without .exe, else whatever `ncat` is on PATH; otherwise stop
+    # BEFORE touching the camera with a clear message instead of a WinError traceback.
+    for c in (path, (path or "") + ".exe"):
+        if c and os.path.isfile(c): return c
+    w = shutil.which("ncat")
+    if w: return w
+    sys.exit("ncat not found (looked for %r and on PATH).\n"
+             "Install Nmap (it includes ncat): https://nmap.org/download.html#windows\n"
+             "or pass --ncat <full path to ncat.exe>." % path)
 def push_file(ip,port,path):
     with open(path,"rb") as f: return _ncat(["--send-only","--wait","15",ip,str(port)],stdin=f).returncode
 def pull_bytes(ip,port,timeout=180):
@@ -409,13 +439,13 @@ def main():
     ap.add_argument("--ip",required=True,help="IP of the camera to flash")
     ap.add_argument("--openipc-dir",required=True)
     ap.add_argument("--backup-dir",required=True)
-    ap.add_argument("--ncat",default=r"C:\Program Files (x86)\Nmap\ncat")
+    ap.add_argument("--ncat",default=r"C:\Program Files (x86)\Nmap\ncat.exe",help="path to ncat (Nmap); default: the Nmap install dir, else ncat on PATH")
     ap.add_argument("--execute",action="store_true",help="actually write (otherwise DRY RUN)")
     ap.add_argument("--auto",action="store_true",
                     help="non-interactive policy: verify OK -> reboot into OpenIPC; "
                          "verify fail / exception -> rollback to vendor + reboot")
     a=ap.parse_args()
-    global NCAT; NCAT=a.ncat
+    global NCAT; NCAT=find_ncat(a.ncat)
 
     cam=Cam(a.ip); cam.login()
     try:
