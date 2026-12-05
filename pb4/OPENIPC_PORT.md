@@ -754,8 +754,44 @@ Check it first: 65536 bytes, magic `78 56 34 12` at 0xF000, **this camera's** MA
 (`hexdump -C -s 0xF000 -n 32 mtd5.bin`). Use only the camera's own backup: the block holds its
 factory MAC.
 
-**PB4: the env cannot be written from Linux, and without the block `bootupdate` is dead too. So
-the first fix needs UART.** At `U-Boot>` (Ctrl-C during `bootupdate`/`sleep 3`):
+**Without UART: put the block back from Linux, then let `bootupdate` fix the rest.**
+Linux cannot write the PB4's env, but it *can* write the flash. `bootupdate` only needs the
+product info to be at 0x7FF000 when the camera powers on. Without the `factory` partition that
+address is the last 64 KiB of `rootfs_data` (mtd4, offset 0xA0000), so:
+
+1. **Back up first** (the overlay settings are lost in step 4), and make a **fresh full dump** for
+   `--current`. From a PC that can reach the camera (TCP only, no same-L2 needed), in `cmd.exe`:
+   ```
+   ssh root@<ip> cat /dev/mtd0 /dev/mtd1 /dev/mtd2 /dev/mtd3 /dev/mtd4 > now_8M.bin
+   ```
+   The result must be 8388608 bytes; the old OpenIPC layout covers the flash with mtd0–mtd4.
+2. **Build the fixed image** from the camera's **stock** backup. It keeps the stock U-Boot and
+   factory block, and writes the env with `640k(rootfs_data),64k(factory)` and
+   `bootcmd=bootupdate; sleep 3; …` (step 4 of the install):
+   ```
+   py -3 tools\fh_bootupdate.py build-pb4 --backup <bk>\flash_8M.bin --uimage … --rootfs … --mac <MAC> --out <bk>\pb4_openipc.bin
+   ```
+3. **Write the factory block into the last 64 KiB of mtd4 and reboot at once.** Copy `mtd5.bin` to
+   the camera with `ssh root@<ip> "cat > /tmp/factory.bin" < mtd5.bin` (cmd.exe), then on the camera:
+   ```sh
+   wc -c < /tmp/factory.bin                         # 65536
+   sync
+   dd if=/tmp/factory.bin of=/dev/mtdblock4 bs=65536 seek=10 conv=fsync
+   dd if=/dev/mtd4 bs=4096 skip=175 count=1 2>/dev/null | hexdump -n 4 -e '1/4 "%08x\n"'   # 12345678
+   ```
+   Do this **only right before step 4**. That block belongs to the mounted jffs2 overlay, which may
+   overwrite it again if the camera keeps running; `mtdblock` itself erases and rewrites the 64 KiB
+   block.
+4. **Start the PC side first, then reboot the camera** (`reboot`). The vendor U-Boot now finds the
+   product info and `bootupdate` takes the image:
+   ```
+   py -3 tools\fh_bootupdate.py flash --image <bk>\pb4_openipc.bin --current now_8M.bin --allow-env-block --camera-broadcast <bcast>
+   ```
+   - The changed blocks are the env block, the kernel/rootfs if they differ, `rootfs_data` (erased:
+     settings lost) and the factory block (now identical).
+   - After `DONE`, power-cycle once, then do step 6 of the install (`/etc/fw_env.config`, reboot).
+
+**With UART** (alternative): at `U-Boot>` (Ctrl-C during `bootupdate`/`sleep 3`):
 ```
 setenv bootargs 'mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)'
 setenv bootcmd 'bootupdate; sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000'
@@ -764,18 +800,17 @@ tftp 0xa1000000 mtd5.bin
 sf probe 0; sf erase 0x7f0000 0x10000; sf write 0xa1000000 0x7f0000 0x10000
 reset
 ```
-- Before `saveenv`, check that the last 64 KiB of the overlay holds nothing important. If it holds
-  data, back up `/overlay` first: `rootfs_data` shrinks from 704K to 640K.
-- Alternatively, set only the env in U-Boot and write the block from OpenIPC after the boot:
-  `flashcp -v /tmp/factory.bin /dev/mtd5`, once `cat /proc/mtd` lists `factory`.
+Before `saveenv`, check that the last 64 KiB of the overlay holds nothing important: `rootfs_data`
+shrinks from 704K to 640K.
 
-After this, `bootupdate` works again (check with `tools/fh_bootupdate.py listen` from the
-camera's L2 segment). Later env changes can then go over the network: `build-pb4` + `flash
+After either path, `bootupdate` works again (check with `tools/fh_bootupdate.py listen` from the
+camera's L2 segment), and later changes go over the network: `build-pb4` + `flash
 --allow-env-block`, see [step 4](#4-build-the-openipc-image).
 
-These U-Boot lines are derived from the layout and the install recipe. They are not yet run on a
-camera: our two PB4s were installed with `build-pb4` and never lost the block. The same check runs
-on any installed PB4 (read-only):
+Neither path has run on a camera yet: our two PB4s were installed with `build-pb4` and never lost
+the block. They follow from the verified pieces: `bootupdate` needs only the magic at 0x7FF000,
+writes from offset 0, and skips identical blocks. To check any installed PB4 (read-only), on the
+new layout:
 ```sh
 dd if=/dev/mtd5 bs=4096 skip=15 count=1 2>/dev/null | hexdump -n 4 -e '1/4 "%08x\n"'   # 12345678
 ```
