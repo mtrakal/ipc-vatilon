@@ -751,8 +751,42 @@ mtd0 0x000000 320K, mtd1 0x050000 2560K, mtd2 0x2D0000 4352K, mtd3 0x710000 576K
 mtd4 0x7A0000 320K, mtd5 0x7F0000 64K.
 
 Check it first: 65536 bytes, magic `78 56 34 12` at 0xF000, **this camera's** MAC at 0xF00C
-(`hexdump -C -s 0xF000 -n 32 mtd5.bin`). Use only the camera's own backup: the block holds its
+(`hexdump -C -s 0xF000 -n 32 mtd5.bin`). Prefer the camera's own backup: the block holds its
 factory MAC.
+
+**No own backup? A block from this repo with your MAC works too.** The vendor U-Boot's `bootupdate`
+checks **only the magic** at 0xF000 (verified in the disassembly). Nothing in the block carries a
+checksum, and OpenIPC does not read it (it takes the MAC from env `ethaddr`). So take the stock
+dump in this repo and write your camera's MAC into it with
+[`tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) `factory-block`:
+```powershell
+py -3 tools\fh_bootupdate.py factory-block --from pb4\mtd\mtd5 --mac E8:B7:23:12:34:56 --out factory.bin
+```
+Use the MAC from `mac.conf`, the sticker, or `cat /sys/class/net/eth0/address` on stock firmware.
+The tool:
+- checks size and magic;
+- also accepts a full 8 MB dump (it then takes the last 64 KiB);
+- changes only the 6 MAC bytes;
+- refuses the placeholder `10:20:30:40:50:60` and multicast MACs.
+
+Then write `factory.bin` as `mtd5.bin` in the steps below.
+
+What is in the block (compared across 3 units, two PB4s and a PB1):
+
+| Offset | Content | Per unit? |
+| --- | --- | --- |
+| 0x0000–0x01FF | 512-byte record, looks encrypted (same 8-byte header `84 74 7c cc 3d 37 74 dc`) | **yes** |
+| 0xF000 | magic `78 56 34 12`, the only thing `bootupdate` checks | no |
+| 0xF004 | 4 bytes, meaning unknown | yes |
+| 0xF008 | manufacturing time, unix seconds (e.g. `0x6683c338` = 2024-07-02) | yes |
+| 0xF00C | **factory MAC**, 6 bytes, echoed as the camera ID in the `try` packet | yes |
+| rest | `00` / `FF` | no |
+
+**Caveat:** a borrowed block is fine for OpenIPC + `bootupdate`. Do **not** go back to the **stock**
+firmware with it. The stock app probably reads the 512-byte per-unit record (device identity /
+licence / cloud ID; not analysed), and two PB4s would then share one identity. If you have
+the camera's own `mtd5.bin`, prefer it.
+
 
 **Without UART: put the block back from Linux, then let `bootupdate` fix the rest.**
 Linux cannot write the PB4's env, but it *can* write the flash. `bootupdate` only needs the

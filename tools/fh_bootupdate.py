@@ -21,6 +21,8 @@
 # Subcommands:
 #   listen          passive: print the cameras' try packets, answer nothing
 #   flash           answer one camera and send an image (see safety below)
+#   factory-block   make a factory block (64 KiB, product info at +0xF000) from any
+#                   stock mtd5 / flash_8M.bin, with this camera's MAC written in
 #   build-pb4       make an 8 MB PB4 image: vendor mtd0 (U-Boot kept, env at
 #                   0x4F000 rewritten) + OpenIPC kernel + rootfs + the vendor
 #                   factory block 0x7F0000 (product info; bootupdate needs it)
@@ -309,6 +311,45 @@ def cmd_build_pb4(a):
         print("   %s=%s" % (k, v))
 
 
+# ---------------------------------------------------------------- factory-block
+def parse_mac(s):
+    h = s.replace(":", "").replace("-", "").strip()
+    if len(h) != 12:
+        sys.exit("bad MAC %r" % s)
+    b = bytes.fromhex(h)
+    if b[0] & 1:
+        sys.exit("MAC %s is multicast (first byte odd)" % s)
+    if b == bytes.fromhex("102030405060"):
+        sys.exit("10:20:30:40:50:60 is the Fullhan placeholder, not a camera MAC")
+    return b
+
+def cmd_factory_block(a):
+    # The vendor U-Boot's bootupdate only checks the magic at +0xF000. The MAC at +0xF00C is
+    # only echoed as the camera ID; OpenIPC takes its MAC from env ethaddr. The first 512 bytes
+    # are a per-unit (probably encrypted) record, likely read by the STOCK app: a block borrowed
+    # from another camera is fine for OpenIPC + bootupdate, but going back to stock firmware with
+    # it may give two cameras the same identity. Prefer the camera's own mtd5 when it exists.
+    src = open(a.source, "rb").read()
+    if len(src) == FLASH_MAX:
+        src = src[FLASH_MAX - BLOCK64K:]             # a full 8 MB dump: take its last 64 KiB
+    if len(src) != BLOCK64K:
+        sys.exit("%s is %d bytes: expected the 64 KiB stock mtd5 (data) or a full 8 MB dump" % (a.source, len(src)))
+    off = PRODUCT_INFO & 0xffff
+    if src[off:off + 4] != PI_MAGIC:
+        sys.exit("%s has no product info magic 12345678 at +0xF000 -- not a factory block" % a.source)
+    blk = bytearray(src)
+    old = bytes(blk[off + 0xC:off + 0x12])
+    if a.mac:
+        blk[off + 0xC:off + 0x12] = parse_mac(a.mac)
+    if os.path.dirname(a.out):
+        os.makedirs(os.path.dirname(a.out), exist_ok=True)
+    open(a.out, "wb").write(blk)
+    fmt = lambda b: ":".join("%02x" % x for x in b)
+    print("[factory] %s written (64 KiB). magic OK; MAC %s -> %s" % (a.out, fmt(old), fmt(blk[off + 0xC:off + 0x12])))
+    if a.mac and old != bytes(blk[off + 0xC:off + 0x12]):
+        print("[factory] borrowed block: fine for OpenIPC + bootupdate; do not use it to go back to stock firmware")
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description="Fullhan vendor U-Boot bootupdate (HSBTUPV1) network flasher")
@@ -335,6 +376,11 @@ def main():
     p.add_argument("--timeout", type=int, default=180, help="seconds to wait for the camera's try")
     p.add_argument("--program-timeout", type=int, default=600)
     p.add_argument("--yes", action="store_true", help="do not ask before a writing transfer")
+    p = sub.add_parser("factory-block", help="make a factory block from any stock mtd5 / flash_8M.bin, with a given MAC")
+    p.add_argument("--from", dest="source", required=True,
+                   help="stock mtd5.bin (64 KiB) or a full 8 MB dump; e.g. the repo's pb1/mtd_complete/mtd5 or pb4/mtd/mtd5")
+    p.add_argument("--mac", help="this camera's MAC to write at +0xF00C (from mac.conf / the sticker); omit to keep it")
+    p.add_argument("--out", required=True)
     p = sub.add_parser("build-pb4", help="build an 8 MB PB4 OpenIPC image with the env rewritten")
     p.add_argument("--backup", required=True, help="full 8 MB dump of this camera")
     p.add_argument("--uimage", required=True)
@@ -346,6 +392,7 @@ def main():
     if a.cmd == "listen": cmd_listen(a)
     elif a.cmd == "flash": cmd_flash(a)
     elif a.cmd == "build-pb4": cmd_build_pb4(a)
+    elif a.cmd == "factory-block": cmd_factory_block(a)
     else: ap.print_help()
 
 if __name__ == "__main__":
