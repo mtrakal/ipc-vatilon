@@ -34,8 +34,8 @@ section); what a flashed install still needs is the boot path and the GPIO lamp 
 > **Status: DONE end to end on a PB4** (10.2.1.251, 2026-12-04): OpenIPC was installed over the
 > network without UART, it boots from flash, and the original MAC and IP were restored. See
 > [the result](#-first-flashed-pb4-openipc-installed-over-the-network-no-uart-1021251-2026-12-04).
-> It is one unit so far. **Still do step 3 (the no-op test) on each unit before anything that
-> writes.**
+> Done on **2 of 2 units** (10.2.1.251 on stock V1.11.78, 10.2.1.250 on V1.14.10). **Still do step 3
+> (the no-op test) on each unit before anything that writes.**
 
 The plan keeps the **vendor U-Boot**: it is never rewritten, and it is the recovery path.
 OpenIPC's kernel and rootfs, plus a new env, are written by the vendor U-Boot's own network
@@ -236,7 +236,7 @@ Afterwards do step 6.
 ## ✅ FIRST FLASHED PB4: OpenIPC installed over the network, no UART (10.2.1.251, 2026-12-04)
 
 The whole procedure below ran end to end on a stock PB4 (FH8856V200, BY25Q64AS, GC4653, stock
-V1.14.10). The vendor U-Boot was kept and nothing was soldered or opened. The PC was on the same /24
+V1.11.78 / `appfs=11178`). The vendor U-Boot was kept and nothing was soldered or opened. The PC was on the same /24
 and ran `tools/fh_bootupdate.py`.
 
 | Step | Result |
@@ -261,6 +261,16 @@ Checked on the running OpenIPC:
 - **mtd5 `factory` byte-identical to the stock factory block** (magic `0x12345678`, factory MAC at
   +0x0C);
 - `bootcmd=bootupdate; sleep 3; …`, so **`bootupdate` network recovery stays available**.
+
+**Second PB4 (10.2.1.250, stock V1.14.10 / `appfs=11410`), same day: same result.** The same vendor
+U-Boot (mtd0 byte-identical to the first unit) and the same procedure:
+- the image was built from **that camera's own** backup;
+- OpenIPC booted from flash;
+- the first boot had a temporary `02:…` MAC; after `/etc/fw_env.config` + reboot it was back on
+  its factory MAC `e8:b7:23:01:13:7b` and IP;
+- the factory block was intact, and `bootcmd` kept `bootupdate`.
+
+2 of 2 PB4s flashed, across two stock firmware versions (V1.11.78, V1.14.10).
 
 ## ✅ VERIFIED on live hardware — the OpenIPC userland runs this camera (RAM test, no flash)
 
@@ -725,6 +735,50 @@ through the right card. The camera, with source IP 0.0.0.0, accepts any destinat
 when `--allow-env-block` is given. `--current` must be a **fresh** dump: an old one would roll the
 vendor jffs2 `custom`/`config` blocks back. In the simulator a full 8 MB image took ~26 s at 1 KiB
 per packet, and retransmits of dropped packets worked.
+
+## Restore the factory block on an installed camera
+
+A PB4 installed with **`build-pb4` + `bootupdate`** (the procedure above) already keeps the factory
+block. This section is for a PB4 whose last 64 KiB was erased, e.g. installed over UART with the
+older recipe (`sf erase 0x750000 0xb0000`, `-(rootfs_data)`). Then:
+- `bootupdate` returns at once (`no product info`);
+- `cat /proc/mtd` has no `factory`;
+- `dd if=/dev/mtd4 …` shows the jffs2 overlay at the end of the flash.
+
+**Which piece of the stock backup is it?** The stock **`mtd5.bin`** ("data", 0x7F0000–0x7FFFFF,
+64 KiB) *is* the factory block; it is also the last 64 KiB of `flash_8M.bin`. The stock layout is:
+mtd0 0x000000 320K, mtd1 0x050000 2560K, mtd2 0x2D0000 4352K, mtd3 0x710000 576K,
+mtd4 0x7A0000 320K, mtd5 0x7F0000 64K.
+
+Check it first: 65536 bytes, magic `78 56 34 12` at 0xF000, **this camera's** MAC at 0xF00C
+(`hexdump -C -s 0xF000 -n 32 mtd5.bin`). Use only the camera's own backup: the block holds its
+factory MAC.
+
+**PB4: the env cannot be written from Linux, and without the block `bootupdate` is dead too. So
+the first fix needs UART.** At `U-Boot>` (Ctrl-C during `bootupdate`/`sleep 3`):
+```
+setenv bootargs 'mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)'
+setenv bootcmd 'bootupdate; sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000'
+saveenv
+tftp 0xa1000000 mtd5.bin
+sf probe 0; sf erase 0x7f0000 0x10000; sf write 0xa1000000 0x7f0000 0x10000
+reset
+```
+- Before `saveenv`, check that the last 64 KiB of the overlay holds nothing important. If it holds
+  data, back up `/overlay` first: `rootfs_data` shrinks from 704K to 640K.
+- Alternatively, set only the env in U-Boot and write the block from OpenIPC after the boot:
+  `flashcp -v /tmp/factory.bin /dev/mtd5`, once `cat /proc/mtd` lists `factory`.
+
+After this, `bootupdate` works again (check with `tools/fh_bootupdate.py listen` from the
+camera's L2 segment). Later env changes can then go over the network: `build-pb4` + `flash
+--allow-env-block`, see [step 4](#4-build-the-openipc-image).
+
+These U-Boot lines are derived from the layout and the install recipe. They are not yet run on a
+camera: our two PB4s were installed with `build-pb4` and never lost the block. The same check runs
+on any installed PB4 (read-only):
+```sh
+dd if=/dev/mtd5 bs=4096 skip=15 count=1 2>/dev/null | hexdump -n 4 -e '1/4 "%08x\n"'   # 12345678
+```
 
 ## Alternative: OpenIPC U-Boot (makes `fw_setenv` work; NOT the current plan)
 

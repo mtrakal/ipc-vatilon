@@ -135,3 +135,62 @@ PB1 specifics:
 
   For another PB1 already on OpenIPC, the same steps apply. Only restore the factory block from
   **that camera's own** stock backup: it carries its factory MAC.
+
+## Restore the factory block on an installed camera
+
+For a PB1 that already runs OpenIPC but was installed with `-(rootfs_data)` (the wiki UART method,
+or the migration script before 2026-12-03). There the last 64 KiB was erased, so `bootupdate`
+returns at once (`no product info`). `retrofit_bootcmd.sh` warns `no 'factory' partition in
+/proc/mtd` in that case. It only checks; it does not write the block.
+
+**Which piece of the stock backup is it?** The stock **`mtd5.bin`** ("data", flash 0x7F0000–0x7FFFFF,
+64 KiB) *is* the factory block: it sits exactly where the new `factory` partition goes. `flash_8M.bin`
+is `mtd0.bin … mtd5.bin` joined in order (stock: mtd0 0x000000 320K, mtd1 0x050000 2560K, mtd2
+0x2D0000 4096K, mtd3 0x6D0000 832K, mtd4 0x7A0000 320K, mtd5 0x7F0000 64K), so `mtd5.bin` = its last
+64 KiB. Check it before writing. It must be 65536 bytes, have the magic `78 56 34 12` at 0xF000, and
+**this camera's** MAC at 0xF00C:
+```sh
+hexdump -C -s 0xF000 -n 32 mtd5.bin
+```
+**Use only the camera's own backup**: the block holds its factory MAC.
+
+Steps (PB1: the env is writable from Linux; done this way on 10.0.1.49):
+1. **Check that the last 64 KiB of the overlay is unused.** It should hold only a jffs2 cleanmarker
+   `85 19 03 20 0c 00 00 00` or `ff`; back up `/overlay` if it holds data:
+   ```sh
+   df -k /overlay
+   dd if=/dev/mtd4 bs=65536 skip=10 count=1 2>/dev/null | hexdump -C | head -4
+   ```
+2. **Shrink `rootfs_data`, add `factory`, reboot.** Then `cat /proc/mtd` must list
+   `mtd5: 00010000 00010000 "factory"`:
+   ```sh
+   fw_setenv bootargs 'mem=29M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)'
+   reboot
+   ```
+3. **Write the block and check the MAC.** Copy it from the PC with a Linux/macOS shell or Windows
+   `cmd.exe` (PowerShell 5 mangles binary redirection):
+   ```sh
+   ssh root@<camera> "cat > /tmp/factory.bin" < mtd5.bin
+   ```
+   Then on the camera:
+   ```sh
+   wc -c < /tmp/factory.bin                    # 65536
+   flashcp -v /tmp/factory.bin /dev/mtd5
+   dd if=/dev/mtd5 bs=1 skip=$((0xF00C)) count=6 2>/dev/null | hexdump -e '5/1 "%02x:" 1/1 "%02x\n"'
+   ```
+4. **Run `sh retrofit_bootcmd.sh`.** It should report `OK: factory product info present`. Then reboot.
+5. *(optional)* **Confirm `bootupdate`.** On a PC in the same L2 segment, run
+   `tools/fh_bootupdate.py listen` and reboot the camera. Expect three `try` lines with
+   `product='IF56N'` and the camera's MAC.
+
+**Whole stock firmware back over UART** (not needed for the steps above). From `U-Boot>`, TFTP the
+whole `flash_8M.bin` (the PB1 has 128 MB RAM) and write everything **from 0x50000 up; never below
+it** (U-Boot + env):
+```
+tftp 0xa1000000 flash_8M.bin
+sf probe 0; sf erase 0x50000 0x7b0000; sf write 0xa1050000 0x50000 0x7b0000
+reset
+```
+Derived from the layout, not yet run on a camera. Without UART, use `fh_bootupdate.py flash --image
+flash_8M.bin --current <fresh dump> --allow-env-block` from the camera's L2 segment instead. On the
+PB1 the env block holds only the env, no U-Boot code.

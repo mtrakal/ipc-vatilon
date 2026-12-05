@@ -36,7 +36,8 @@ Board facts (flash layout, env, GPIO, sensor, findings) are in [OPENIPC_PORT.md]
 - the vendor U-Boot and the factory block are untouched, and `bootupdate` recovery stays available;
 - after the `/etc/fw_env.config` step and a reboot, the original MAC and IP are back.
 
-It is one unit so far: run the no-op test (step 3) on every camera first.
+Done on 2 of 2 units (stock V1.11.78 and V1.14.10). Still run the no-op test (step 3) on every
+camera first.
 
 **You need:**
 - a PC with **Python 3** in the **same L2 segment** as the camera (the vendor U-Boot's network flasher
