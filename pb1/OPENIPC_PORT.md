@@ -218,13 +218,20 @@ Steps (PB1: the env is writable from Linux; done this way on 10.0.1.49):
    `product='IF56N'` and the camera's MAC.
 
 **Whole stock firmware back over UART** (not needed for the steps above). From `U-Boot>`, TFTP the
-whole `flash_8M.bin` (the PB1 has 128 MB RAM) and write everything **from 0x50000 up; never below
-it** (U-Boot + env):
+whole `flash_8M.bin` (the PB1 has 128 MB RAM). Write everything **from 0x40000 up**: the stock
+**env block** must go back too. Otherwise the stock kernel boots with OpenIPC's `bootargs`, where
+`root=/dev/mtdblock3` under OpenIPC's `mtdparts` is 0x250000, inside the stock kernel partition, and
+it finds no root filesystem. On the PB1 that block holds only the env (U-Boot code ends at 0x3D800),
+so it is safe to write. **Never write below 0x40000** (U-Boot code):
 ```
 tftp 0xa1000000 flash_8M.bin
-sf probe 0; sf erase 0x50000 0x7b0000; sf write 0xa1050000 0x50000 0x7b0000
+sf probe 0; sf erase 0x40000 0x7c0000; sf write 0xa1040000 0x40000 0x7c0000
 reset
 ```
+(Corrected 2026-12-07. The earlier version started at 0x50000 and left OpenIPC's env in place;
+thanks to openipc-ai in #1610.)
+The PB4 is different: its env block also holds the end of the U-Boot code, so there use the
+`bootupdate` way back in `pb4/OPENIPC_PORT.md` (step 7).
 Derived from the layout, not yet run on a camera. Without UART, use `fh_bootupdate.py flash --image
 flash_8M.bin --current <fresh dump> --allow-env-block` from the camera's L2 segment instead. On the
 PB1 the env block holds only the env, no U-Boot code.
