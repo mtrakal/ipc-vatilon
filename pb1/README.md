@@ -63,6 +63,10 @@ The script keeps the vendor U-Boot and writes
 It uses `mtdparts=…,640k(rootfs_data),64k(factory)` so the factory product info that `bootupdate`
 needs survives, and it keeps the camera's MAC.
 
+**Telnet password unknown (newer stock firmware)?** Install over the network with the vendor U-Boot's
+`bootupdate` instead: `tools/fh_bootupdate.py build-pb1` + `flash`. The camera keeps its own factory
+block and MAC. See [`OPENIPC_PORT.md`](OPENIPC_PORT.md) → "Install over stock without a telnet login".
+
 ---
 
 # Install worklog (first network flash of a PB1, 2026-11 / 2026-12)

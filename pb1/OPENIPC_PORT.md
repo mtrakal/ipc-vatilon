@@ -136,6 +136,47 @@ PB1 specifics:
   For another PB1 already on OpenIPC, the same steps apply. Only restore the factory block from
   **that camera's own** stock backup: it carries its factory MAC.
 
+## Install over stock without a telnet login (`build-pb1`)
+
+For a stock PB1 whose telnet password is unknown (newer stock firmware), use `bootupdate` instead of
+the migration script. This needs no login: the stock `bootcmd` already starts with `bootupdate`
+(`bootcmd=bootupdate;sf probe 0;sf read 0xa1000000 0x50000 0x280000;bootm 0xa1000000`), and the
+stock camera still has its factory block.
+
+Why it keeps the camera's own MAC: on a stock unit the factory block 0x7F0000–0x7FFFFF is the
+camera's own. Checked on V1.08.89: magic `0x12345678` at 0x7FF000, and the MAC at +0xF00C is the same
+as the vendor `mac.conf`. `build-pb1` makes an image that **stops at 0x7F0000**, so that block is
+never sent. The `try` packet in `listen` shows the same MAC.
+
+```powershell
+# 1. is bootupdate there? (passive) -- power-cycle the camera, note product IF56N + the MAC
+py -3 tools\fh_bootupdate.py listen
+# 2. image: any stock PB1 dump works as --backup (U-Boot + env are identical across units)
+py -3 tools\fh_bootupdate.py build-pb1 --backup <stock flash_8M.bin> --uimage <dir>\uImage.fh8856v100 --rootfs <dir>\rootfs.squashfs.fh8856v100 --out pb1_openipc.bin
+# 3. send it, then power-cycle once more (U-Boot keeps the old env in RAM)
+py -3 tools\fh_bootupdate.py flash --image pb1_openipc.bin --current <the same stock flash_8M.bin> --allow-env-block --mac <MAC from step 1> --camera-broadcast <subnet broadcast>
+```
+
+What the image holds:
+- 0x0–0x3FFFF: the vendor U-Boot, unchanged. The camera skips those blocks because they are identical.
+- 0x40000: the stock env with the OpenIPC `bootargs`/`bootcmd` (`bootupdate; sleep 3; …`). The
+  `10:20:30:40:50:60` placeholder `ethaddr` is dropped.
+- 0x50000: the kernel, and 0x250000: the rootfs.
+- 0x750000–0x7EFFFF: `rootfs_data`, erased. On stock that range holds the vendor `custom`/`config` jffs2.
+
+The MAC: a nightly with OpenIPC/firmware#3082 takes it from the factory block. On an older one, run
+`fw_setenv ethaddr <MAC from listen>` after the first boot, or build with `--mac`.
+
+Limits:
+- There is no backup of the stock firmware.
+- The PC must be in the same L2 segment as the camera.
+- `--current` is the donor dump here. So the U-Boot check only proves that the image keeps the
+  donor's U-Boot. If a newer stock firmware ever ships a different U-Boot, the camera would rewrite
+  its U-Boot blocks with the donor's (~1 s, keep it powered).
+- Tested offline (2026-12-07): the 0x50000–0x7EFFFF range is byte-identical to what the telnet
+  script stages for the same camera, and two different stock dumps give the same image except the env.
+  Not yet run on a camera.
+
 ## Restore the factory block on an installed camera
 
 For a PB1 that already runs OpenIPC but was installed with `-(rootfs_data)` (the wiki UART method,

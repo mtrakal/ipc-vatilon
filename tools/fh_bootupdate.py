@@ -26,6 +26,10 @@
 #   build-pb4       make an 8 MB PB4 image: vendor mtd0 (U-Boot kept, env at
 #                   0x4F000 rewritten) + OpenIPC kernel + rootfs + the vendor
 #                   factory block 0x7F0000 (product info; bootupdate needs it)
+#   build-pb1       make a PB1 image 0x0-0x7EFFFF: vendor U-Boot kept, env block
+#                   0x40000 rewritten, OpenIPC kernel + rootfs, rootfs_data erased.
+#                   The factory block is NOT in it -> the camera keeps its own
+#                   (and its own MAC). For a stock PB1 with no telnet login.
 #
 # SAFETY (flash):
 #   * --current DUMP is required: a fresh full dump of THIS camera's flash.
@@ -311,6 +315,63 @@ def cmd_build_pb4(a):
         print("   %s=%s" % (k, v))
 
 
+# ---------------------------------------------------------------- build-pb1
+# PB1 (FH8856V100): U-Boot code ends at 0x3D800, the 64 KiB block 0x40000 holds ONLY the env.
+# U-Boot + stock env are byte-identical across the PB1 units checked (3 dumps, fw 2022 and V1.08.89),
+# so ANY stock PB1 dump works as --backup. The image stops at 0x7F0000: the factory block
+# (product info + this camera's MAC) is never part of it and stays the camera's own.
+PB1_ENV_OFF, PB1_ENV_SIZE = 0x40000, 0x10000
+PB1_KERN, PB1_KERN_MAX = 0x50000, 0x200000
+PB1_ROOT, PB1_ROOT_MAX = 0x250000, 0x500000
+PB1_IMAGE_END = 0x7F0000
+PB1_BOOTARGS = ("mem=29M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init "
+                "mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)")
+PB1_BOOTCMD_TAIL = "sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000"
+
+def cmd_build_pb1(a):
+    flash = open(a.backup, "rb").read()
+    if len(flash) != FLASH_MAX:
+        sys.exit("--backup must be a full 8 MB PB1 dump (flash_8M.bin)")
+    env = flash[PB1_ENV_OFF:PB1_ENV_OFF + PB1_ENV_SIZE]
+    if struct.unpack_from("<I", env)[0] != zlib.crc32(env[4:]) & 0xffffffff:
+        sys.exit("the backup's env at 0x40000 has a bad CRC -- not a PB1 dump?")
+    pairs = env_parse(env)
+    d = dict(pairs)
+    if d.get("product") != "IF56N" or "spi_flash:" not in d.get("bootargs", ""):
+        sys.exit("env product=%r / bootargs %r: not a PB1 (FH8856V100) dump" % (d.get("product"), d.get("bootargs")))
+    bootcmd = ("bootupdate; " if not a.no_bootupdate else "") + PB1_BOOTCMD_TAIL
+    new = {"bootargs": PB1_BOOTARGS, "bootcmd": bootcmd}
+    if a.mac:
+        new["ethaddr"] = ":".join("%02x" % b for b in parse_mac(a.mac))
+    # ethaddr: the stock env only has the 10:20:30:40:50:60 placeholder -> dropped unless --mac.
+    # OpenIPC's check_mac then takes the MAC from the factory block (the camera's own on a stock unit).
+    pairs = [(k, new.pop(k, v)) for k, v in pairs if not (k == "ethaddr" and not a.mac)] + list(new.items())
+    uimg = open(a.uimage, "rb").read()
+    root = open(a.rootfs, "rb").read()
+    if uimg[:4] != b"\x27\x05\x19\x56" or len(uimg) > PB1_KERN_MAX:
+        sys.exit("bad uImage (magic/size)")
+    if root[:4] != b"hsqs" or len(root) > PB1_ROOT_MAX:
+        sys.exit("bad rootfs (magic/size)")
+    out = bytearray(b"\xff" * PB1_IMAGE_END)
+    out[0:PB1_ENV_OFF] = flash[0:PB1_ENV_OFF]                  # vendor U-Boot kept byte for byte
+    out[PB1_ENV_OFF:PB1_ENV_OFF + PB1_ENV_SIZE] = env_build(pairs, PB1_ENV_SIZE)
+    out[PB1_KERN:PB1_KERN + len(uimg)] = uimg
+    out[PB1_ROOT:PB1_ROOT + len(root)] = root                  # 0x750000-0x7EFFFF stays 0xFF = empty rootfs_data
+    assert len(out) == PB1_IMAGE_END and out[0:PB1_ENV_OFF] == flash[0:PB1_ENV_OFF]
+    if os.path.dirname(a.out):
+        os.makedirs(os.path.dirname(a.out), exist_ok=True)
+    open(a.out, "wb").write(out)
+    print("[build] %s written (%#x bytes = up to the factory block, which is NOT included). env at 0x40000:"
+          % (a.out, PB1_IMAGE_END))
+    for k, v in env_parse(bytes(out[PB1_ENV_OFF:PB1_ENV_OFF + PB1_ENV_SIZE])):
+        print("   %s=%s" % (k, v))
+    if not a.mac:
+        print("[build] no ethaddr in the env: OpenIPC takes the MAC from the camera's factory block (needs a nightly")
+        print("        with OpenIPC/firmware#3082); otherwise `fw_setenv ethaddr <MAC from listen>` after the first boot.")
+    print("[build] flash: fh_bootupdate.py flash --image %s --current <this camera's dump, or the same stock"
+          " dump> --allow-env-block" % a.out)
+
+
 # ---------------------------------------------------------------- factory-block
 def parse_mac(s):
     h = s.replace(":", "").replace("-", "").strip()
@@ -388,10 +449,20 @@ def main():
     p.add_argument("--mac", help="ethaddr to store (e.g. from mac.conf)")
     p.add_argument("--no-bootupdate", action="store_true", help="drop `bootupdate;` from bootcmd (loses network recovery)")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("build-pb1", help="build a PB1 OpenIPC image (0x0-0x7EFFFF, factory block excluded) "
+                                         "to install over stock without telnet")
+    p.add_argument("--backup", required=True,
+                   help="full 8 MB stock PB1 dump: this camera's, or ANY stock PB1 (U-Boot + env are identical)")
+    p.add_argument("--uimage", required=True)
+    p.add_argument("--rootfs", required=True)
+    p.add_argument("--mac", help="ethaddr to store (MAC from `listen`); omit = no ethaddr, MAC from the factory block")
+    p.add_argument("--no-bootupdate", action="store_true", help="drop `bootupdate;` from bootcmd (loses network recovery)")
+    p.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.cmd == "listen": cmd_listen(a)
     elif a.cmd == "flash": cmd_flash(a)
     elif a.cmd == "build-pb4": cmd_build_pb4(a)
+    elif a.cmd == "build-pb1": cmd_build_pb1(a)
     elif a.cmd == "factory-block": cmd_factory_block(a)
     else: ap.print_help()
 
