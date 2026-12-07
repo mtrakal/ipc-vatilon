@@ -191,7 +191,9 @@ python flash_openipc_pb1.py --ip <IP> --openipc-dir ./openipc --backup-dir ./bk_
 8 MB image (vendor U-Boot from mtd0 + uImage@0x50000 + rootfs@0x250000) → upload
 `flashcp`+`libc.so`+`fw_printenv`(+symlink `fw_setenv`) into /tmp → read-only env test →
 remember the **original bootargs/bootcmd for rollback**. **(with --execute):** `flashcp -v`
-mtd1/mtd2/mtd3, erase mtd4/mtd5, `fw_setenv` the new bootargs+bootcmd.
+mtd1–mtd4 (mtd3/mtd4 = rootfs tail + erased `rootfs_data`), `fw_setenv` the new bootargs+bootcmd.
+**mtd5** (stock `data` = the factory block, kept as-is since 2026-12-03) is identical to the
+backup, so it is **not written at all** (skipped since 2026-12-07, so the factory data is never erased).
 
 **Then BEFORE rebooting it pulls the whole flash back to the PC and VERIFIES** (U-Boot code
 preserved, env CRC OK + contains the new bootargs/bootcmd, kernel and rootfs byte-identical,
@@ -200,8 +202,9 @@ rootfs_data erased). Only then does it **ask interactively:** `[r]eboot into Ope
 (the camera is still running vendor Linux — the reboot is the only point of no return, so a
 network rollback is possible up until then).
 
-**Rollback** = `flashcp` the original mtd1–mtd5 from the backup + `fw_setenv` back to the original
-bootargs/bootcmd + verify → optionally reboot into the vendor FW.
+**Rollback** = `flashcp` the original mtd1–mtd4 from the backup (any partition that was not changed,
+i.e. mtd5, is skipped) + `fw_setenv` back to the original bootargs/bootcmd + verify → optionally
+reboot into the vendor FW.
 
 **Tools in `openipc/`** (extracted from the OpenIPC rootfs, all ARMv6KZ+musl): `flashcp` (= the
 rootfs's `bin/busybox`; `usr/sbin/flashcp` is a symlink to it),

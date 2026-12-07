@@ -19,8 +19,10 @@
 #     via OpenIPC fw_setenv (ARMv6KZ+musl, run through the /tmp/libc.so loader),
 #     fw_env.config:  /dev/mtd0 0x40000 0x10000 0x1000  (CRC verified live)
 #   - OpenIPC uImage -> 0x50000, rootfs -> 0x250000; "tiled" write along the VENDOR
-#     partitions: flashcp -v mtd1..mtd5 (mtd3/4/5 are 0xFF = rootfs padding +
-#     rootfs_data, so flashcp erases them). mtd0 (U-Boot code) is left untouched.
+#     partitions: flashcp -v mtd1..mtd4 (mtd3/4 are 0xFF = rootfs padding +
+#     rootfs_data, so flashcp erases them). mtd5 (stock "data" = the factory block)
+#     is identical to the backup and is SKIPPED, so it is never erased. mtd0 (U-Boot
+#     code + env block) is left untouched; the env is changed with fw_setenv.
 #   - env written literally (vendor U-Boot has no OpenIPC env variables) — the
 #     values are the OpenIPC defaults.
 #
@@ -370,11 +372,21 @@ def quiesce(cam):
         cam.run("umount -f %s 2>/dev/null"%mp)
     print("[quiesce] OK — ipcam gracefully stopped, watchdog fed by the OpenIPC applet (ioctl)")
 
-def do_flash(cam, ip, slices):
-    # NOTE: call this only AFTER quiesce(cam). flashcp ALL of mtd1..mtd5 from the tiled
-    # slices. mtd3/4/5 are 0xFF (rootfs padding + rootfs_data) -> flashcp erases and
-    # VERIFIES them. No dependency on /usr/app/bin (that lives on mtd2, which we erase).
+def _same_file(a, b):
+    try:
+        return open(a, "rb").read() == open(b, "rb").read()
+    except OSError:
+        return False
+
+def do_flash(cam, ip, slices, backup_dir=None):
+    # NOTE: call this only AFTER quiesce(cam). flashcp mtd1..mtd4 from the tiled slices.
+    # mtd3/4 are 0xFF (rootfs padding + rootfs_data) -> flashcp erases and VERIFIES them.
+    # A slice identical to the camera's backup is SKIPPED: that is always mtd5 (stock "data"
+    # = the factory block, kept as-is), so the factory data is never erased and rewritten.
+    # No dependency on /usr/app/bin (that lives on mtd2, which we erase).
     for i,name in enumerate(("mtd1","mtd2","mtd3","mtd4","mtd5")):
+        if backup_dir and _same_file(slices[name], os.path.join(backup_dir, name+".bin")):
+            print("[flash] %s: identical to the backup -> not written"%name); continue
         flashcp_part(cam,ip,name,slices[name],29201+i)
 
 def set_env(cam, bootargs, bootcmd):
@@ -414,6 +426,8 @@ def rollback(cam, ip, backup_dir, orig_bootargs, orig_bootcmd):
     print("[rollback] restoring the original firmware…")
     for i,name in enumerate(("mtd1","mtd2","mtd3","mtd4","mtd5")):
         p=os.path.join(backup_dir,name+".bin")
+        if _same_file(p, os.path.join(backup_dir,"stage",name+"_new.bin")):
+            print("[rollback] %s: was not changed -> not rewritten"%name); continue
         flashcp_part(cam,ip,name,p,29301+i)
     if orig_bootargs is not None: set_env(cam, orig_bootargs, orig_bootcmd)
     print("[rollback] verifying…")
@@ -473,7 +487,7 @@ def main():
         quiesced=False
         try:
             quiesce(cam); quiesced=True   # from here ipcam is dead, watchdog fed by the feeder
-            do_flash(cam,a.ip,slices)
+            do_flash(cam,a.ip,slices,a.backup_dir)
             set_env(cam,BOOTARGS,BOOTCMD)
             if vendor_mac:
                 # keep the original MAC -> same DHCP IP; OpenIPC check_mac leaves a non-placeholder alone
