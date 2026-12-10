@@ -136,10 +136,50 @@ PB1 specifics:
   For another PB1 already on OpenIPC, the same steps apply. Only restore the factory block from
   **that camera's own** stock backup: it carries its factory MAC.
 
+## Unknown telnet password: open a passwordless root shell via `system_wapper` (UDP 6789)
+
+Some Vatilon/ASECAM firmwares run `/usr/app/bin/system_wapper` at boot (started from `run.sh`,
+right after `telnetd -p 2360 &`). It is an **unauthenticated command-execution service** listening
+on **UDP port 6789**: one packet makes it run any shell command as root. So on these firmwares you
+do not need the telnet password at all — you tell it to start a second `telnetd` with `/bin/sh` as
+the login program and connect to that with no password.
+
+- **It can be done at any time while the camera runs, not only during boot.** "On boot" only means
+  the *daemon* `system_wapper` is launched then; it then listens on 6789 continuously. Send the
+  packet whenever the camera is up — no reboot, no boot window.
+- Firmware-version dependent. Reported working on V1.16.39-20250721, V1.17.37-20251230,
+  V1.18.09-20260512 (skleeschulte's gist, 2026). Confirmed present on the **FH8852V201** dump too:
+  `firmware/binaries/run.sh:72–75` starts `telnetd -p 2360 &` and then `/tmp/system_wapper &`.
+- Packet (little-endian): `u32 async_flag` + `u32 capture_flag` + the command bytes + a NUL.
+  `async_flag=1` (detached thread), `capture_flag=0` (no popen capture — needed for a daemon, else
+  popen blocks on the held stdout pipe). It replies with a 4-byte little-endian status code.
+- The tool (skleeschulte's `start_root_telnet.py`, verified by reading it, not yet run by us):
+  ```python
+  # sends to UDP 6789:
+  cmd = b"/usr/sbin/telnetd -l /bin/sh -p 23 >/dev/null 2>&1 &"
+  pkt = struct.pack("<II", 1, 0) + cmd + b"\x00"
+  # then: telnet <camera> 23   -> root shell, no password
+  ```
+  https://gist.github.com/skleeschulte/82116601b1f4b7346eecf46ee9a0f343
+- Stock telnet is already on **2360** (`telnetd -p 2360`), so you may not need a second telnetd at
+  all if you learn the stock password; but when the password is unknown, this bypasses it.
+
+Caveats:
+- This is a remote root hole that **anyone on the same L2 network** can use just as easily. It is a
+  reason to reflash to OpenIPC, not a feature to leave running.
+- `telnetd -l /bin/sh` is a login-less shell. Our migration script expects the stock telnet login
+  on 2360; to drive it from the script, you would adapt it to this shell (no login prompt), or just
+  use the shell to run the `flashcp`/`fw_setenv` steps by hand.
+- Once you have this root shell, you can read the camera's own flash for a real per-unit backup
+  (unlike the `bootupdate`/`build-pb1` path below, which has none). That makes this the preferred
+  route when the firmware supports it.
+
+If the firmware has no `system_wapper` (older/other builds), fall back to `build-pb1` below.
+
 ## Install over stock without a telnet login (`build-pb1`)
 
-For a stock PB1 whose telnet password is unknown (newer stock firmware), use `bootupdate` instead of
-the migration script. This needs no login: the stock `bootcmd` already starts with `bootupdate`
+For a stock PB1 whose telnet password is unknown (newer stock firmware) **and that has no
+`system_wapper`**, use `bootupdate` instead of the migration script. This needs no login: the stock `bootcmd` already starts with `bootupdate`
 (`bootcmd=bootupdate;sf probe 0;sf read 0xa1000000 0x50000 0x280000;bootm 0xa1000000`), and the
 stock camera still has its factory block.
 
