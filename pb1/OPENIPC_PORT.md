@@ -176,6 +176,22 @@ Caveats:
 
 If the firmware has no `system_wapper` (older/other builds), fall back to `build-pb1` below.
 
+## NOR layout: split vs. fixed-slot
+
+OpenIPC changed the FH8856V100 flash layout. **Which one you install decides whether the camera can
+ever `sysupgrade`.**
+
+- **Split (OpenIPC release ≥ 2026-12-17, current).** One `firmware.bin` = a uImage with the squashfs
+  straight after it, written at **0x50000**. The kernel finds both there and carves
+  `kernel`/`rootfs`/`rootfs_data` out of everything up to the end of the flash. mtdparts has no fixed
+  slots: `mtdparts=spi_flash:256k(boot),64k(env),-(firmware)`. `sysupgrade -k -r` upgrades this layout.
+  Because `rootfs_data` now runs to the **last byte**, the **first boot overwrites the factory block** —
+  after that the MAC lives only in env `ethaddr` (keep it set) and `bootupdate` recovery is gone.
+- **Fixed-slot (OpenIPC build ≤ 2026-12-16, legacy).** Separate `kernel` @0x50000 and `rootfs`
+  @0x250000, with a 64k `factory` partition at 0x7F0000 that survives. **The current `sysupgrade`
+  refuses this layout.** The release no longer ships a fixed-slot tarball. A camera already installed
+  this way is not stuck — move it with `migrate-pb1` (below).
+
 ## Install over stock without a telnet login (`build-pb1`)
 
 For a stock PB1 whose telnet password is unknown (newer stock firmware) **and that has no
@@ -183,29 +199,38 @@ For a stock PB1 whose telnet password is unknown (newer stock firmware) **and th
 (`bootcmd=bootupdate;sf probe 0;sf read 0xa1000000 0x50000 0x280000;bootm 0xa1000000`), and the
 stock camera still has its factory block.
 
-Why it keeps the camera's own MAC: on a stock unit the factory block 0x7F0000–0x7FFFFF is the
-camera's own. Checked on V1.08.89: magic `0x12345678` at 0x7FF000, and the MAC at +0xF00C is the same
-as the vendor `mac.conf`. `build-pb1` makes an image that **stops at 0x7F0000**, so that block is
-never sent. The `try` packet in `listen` shows the same MAC.
+Why it keeps the camera's own MAC (while the block lasts): on a stock unit the factory block
+0x7F0000–0x7FFFFF is the camera's own. Checked on V1.08.89: magic `0x12345678` at 0x7FF000, and the MAC
+at +0xF00C is the same as the vendor `mac.conf`. `build-pb1` makes an image that **stops at 0x7F0000**,
+so that block is never sent. The `try` packet in `listen` shows the same MAC. On the split layout the
+block is overwritten on the first boot, so give the camera its MAC in `ethaddr` (`--mac`, or `listen`
+then `fw_setenv`) **before** that happens.
 
 ```powershell
 # 1. is bootupdate there? (passive) -- power-cycle the camera, note product IF56N + the MAC
 py -3 tools\fh_bootupdate.py listen
-# 2. image: any stock PB1 dump works as --backup (U-Boot + env are identical across units)
-py -3 tools\fh_bootupdate.py build-pb1 --backup <stock flash_8M.bin> --uimage <dir>\uImage.fh8856v100 --rootfs <dir>\rootfs.squashfs.fh8856v100 --out pb1_openipc.bin
+# 2. image (SPLIT, current): any stock PB1 dump works as --backup (U-Boot + env are identical).
+#    --mac writes ethaddr (recommended: the factory block won't survive the first boot).
+py -3 tools\fh_bootupdate.py build-pb1 --backup <stock flash_8M.bin> --firmware <dir>\firmware.bin.fh8856v100 --mac <MAC from step 1> --out pb1_openipc.bin
 # 3. send it, then power-cycle once more (U-Boot keeps the old env in RAM)
 py -3 tools\fh_bootupdate.py flash --image pb1_openipc.bin --current <the same stock flash_8M.bin> --allow-env-block --mac <MAC from step 1> --camera-broadcast <subnet broadcast>
 ```
 
-What the image holds:
-- 0x0–0x3FFFF: the vendor U-Boot, unchanged. The camera skips those blocks because they are identical.
-- 0x40000: the stock env with the OpenIPC `bootargs`/`bootcmd` (`bootupdate; sleep 3; …`). The
-  `10:20:30:40:50:60` placeholder `ethaddr` is dropped.
-- 0x50000: the kernel, and 0x250000: the rootfs.
-- 0x750000–0x7EFFFF: `rootfs_data`, erased. On stock that range holds the vendor `custom`/`config` jffs2.
+For a **legacy ≤ 12-16** build instead, pass `--uimage <…>\uImage.fh8856v100 --rootfs
+<…>\rootfs.squashfs.fh8856v100` in place of `--firmware` (the tool then builds the fixed-slot image and
+warns that `sysupgrade` will refuse it).
 
-The MAC: a nightly with OpenIPC/firmware#3082 takes it from the factory block. On an older one, run
-`fw_setenv ethaddr <MAC from listen>` after the first boot, or build with `--mac`.
+What the split image holds:
+- 0x0–0x3FFFF: the vendor U-Boot, unchanged. The camera skips those blocks because they are identical.
+- 0x40000: the stock env with the OpenIPC split `bootargs`/`bootcmd` (`bootupdate; sleep 3; …`,
+  `mtdparts=…,-(firmware)`). The `10:20:30:40:50:60` placeholder `ethaddr` is dropped unless `--mac`.
+- 0x50000: `firmware.bin` (uImage + squashfs).
+- end of `firmware.bin` – 0x7EFFFF: erased, for a fresh `rootfs_data`. On stock that range holds the
+  vendor `custom`/`config` jffs2.
+
+The MAC: set it with `--mac` (strongly preferred on split). A nightly with OpenIPC/firmware#3082 can
+take it from the factory block, but only until the first boot overwrites the block — on split, rely on
+`ethaddr`.
 
 Limits:
 - There is no backup of the stock firmware.
@@ -213,9 +238,36 @@ Limits:
 - `--current` is the donor dump here. So the U-Boot check only proves that the image keeps the
   donor's U-Boot. If a newer stock firmware ever ships a different U-Boot, the camera would rewrite
   its U-Boot blocks with the donor's (~1 s, keep it powered).
-- Tested offline (2026-12-07): the 0x50000–0x7EFFFF range is byte-identical to what the telnet
-  script stages for the same camera, and two different stock dumps give the same image except the env.
-  Not yet run on a camera.
+- Tested offline (2026-12-27): with `--firmware`, length 0x7F0000, U-Boot 0x0–0x40000 byte-identical to
+  stock, env CRC valid with the split mtdparts, `firmware.bin` byte-exact at 0x50000, tail erased; the
+  legacy `--uimage/--rootfs` path still produces the fixed-slot image; `--mac`/`--no-bootupdate` and the
+  error guards all behave. `firmware.bin` was synthesised (uImage ∥ squashfs) for the layout test. Not
+  yet run on a camera.
+
+## Move an installed fixed-slot camera to split (`migrate-pb1`)
+
+A PB1 already running OpenIPC on the **fixed-slot** layout (installed 2026-12-03…12-16) is refused by
+the current `sysupgrade`. It still has its factory block, so `bootupdate` works **one last time** to
+move it to split. `migrate-pb1` builds that image from the camera's own dump: keeps its U-Boot and its
+env `ethaddr` (its only MAC home after the move), rewrites the env to the split `bootargs`/`bootcmd`,
+puts `firmware.bin` at 0x50000, leaves the rest erased.
+
+```sh
+# 1. on the camera, make sure ethaddr holds its real MAC (it has nowhere else to live after)
+ssh root@<camera> "fw_printenv ethaddr"      # set it if missing: fw_setenv ethaddr <its MAC>
+# 2. dump the camera (8388608 bytes)
+ssh root@<camera> "cat /dev/mtd0 /dev/mtd1 /dev/mtd2 /dev/mtd3 /dev/mtd4 /dev/mtd5" > current.bin
+```
+```powershell
+# 3. build the split image (refuses if the dump has no real ethaddr; pass --mac to override)
+py -3 tools\fh_bootupdate.py migrate-pb1 --backup current.bin --firmware <dir>\firmware.bin.fh8856v100 --out migrate.bin
+# 4. flash it, reboot, then power-cycle once after it is up
+py -3 tools\fh_bootupdate.py flash --image migrate.bin --current current.bin --allow-env-block --camera-broadcast <subnet broadcast>
+```
+After that `sysupgrade -k -r` works like on any split camera. `bootupdate` recovery is gone once the
+first boot overwrites the factory block. (This mirrors the maintainer's `migrate.py` from
+OpenIPC/firmware#1610, folded into our tool; the maintainer verified the recipe on an emulated
+FH8856V100.)
 
 ## Restore the factory block on an installed camera
 

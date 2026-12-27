@@ -14,32 +14,43 @@
 #  does it ask: reboot / rollback / leave. Without UART there is no recovery once
 #  it has rebooted into a non-working system -> treat the first unit as sacrificial.
 #
+#  SPLIT NOR layout (OpenIPC release >= 2026-12-17). The release now ships ONE firmware.bin
+#  (uImage + squashfs); the kernel carves kernel/rootfs/rootfs_data out of everything from
+#  0x50000 to the end of the flash. NOTE: the real-PB1 hardware run (OpenIPC/firmware#1610)
+#  was done on the OLD fixed-slot image; this split variant is verified offline (byte layout
+#  + read-back checks) but NOT yet re-run on hardware -> treat the first unit as sacrificial.
+#
 #  Method:
 #   - telnet :2360 (root/ipc@hs66); mtd0 (U-Boot) is NOT overwritten, env is set
 #     via OpenIPC fw_setenv (ARMv6KZ+musl, run through the /tmp/libc.so loader),
 #     fw_env.config:  /dev/mtd0 0x40000 0x10000 0x1000  (CRC verified live)
-#   - OpenIPC uImage -> 0x50000, rootfs -> 0x250000; "tiled" write along the VENDOR
-#     partitions: flashcp -v mtd1..mtd4 (mtd3/4 are 0xFF = rootfs padding +
-#     rootfs_data, so flashcp erases them). mtd5 (stock "data" = the factory block)
-#     is identical to the backup and is SKIPPED, so it is never erased. mtd0 (U-Boot
-#     code + env block) is left untouched; the env is changed with fw_setenv.
+#   - OpenIPC firmware.bin -> 0x50000 (split: nothing else placed; the tail to 0x7F0000 stays
+#     0xFF = fresh rootfs_data). "Tiled" write along the VENDOR partitions: flashcp -v mtd1..mtd4
+#     (the slices past the end of firmware.bin are 0xFF, so flashcp erases them). mtd5 (stock
+#     "data" = the factory block) is identical to the backup and is SKIPPED, so it is never
+#     erased HERE -- but on the split layout the first OpenIPC boot's rootfs_data overwrites it,
+#     so the MAC is copied into env `ethaddr` below. mtd0 (U-Boot + env) is left untouched; the
+#     env is changed with fw_setenv.
 #   - env written literally (vendor U-Boot has no OpenIPC env variables) — the
-#     values are the OpenIPC defaults.
+#     values are the OpenIPC defaults for the split layout (mtdparts=...,-(firmware)).
 #
 #  PC requirements: python3, ncat (Nmap) -- and these files.
 #
 #  --openipc-dir LAYOUT (one flat folder; the script reads these exact names):
 #    <openipc-dir>/
-#      uImage.fh8856v100             <- from openipc.fh8856v100-nor-lite.tgz (OpenIPC/firmware
-#      rootfs.squashfs.fh8856v100    <-   release "latest"); the .md5sum files may stay
+#      firmware.bin.fh8856v100       <- from openipc.fh8856v100-nor-lite-split.tgz (OpenIPC/firmware
+#                                         release "latest"); the uImage + squashfs image @0x50000
 #      flashcp                       <- rootfs bin/busybox, RENAMED to flashcp
 #                                       (rootfs usr/sbin/flashcp is only a symlink to
 #                                       busybox; busybox picks the applet from its name)
 #      fw_printenv                   <- rootfs usr/sbin/fw_printenv (fw_setenv = same binary)
 #      libc.so                       <- rootfs lib/libc.so (musl; also the ELF loader)
 #      fw_env.config                 (written by the script itself)
+#  The three tool files come from the rootfs squashfs. If the tgz ships rootfs.squashfs.fh8856v100
+#  separately, extract from it; otherwise carve the squashfs out of firmware.bin (it starts at the
+#  `hsqs` magic right after the uImage) and extract from that.
 #  Prepare it (Windows: tar is built in, 7-Zip reads squashfs):
-#    tar -xzf openipc.fh8856v100-nor-lite.tgz -C <openipc-dir>
+#    tar -xzf openipc.fh8856v100-nor-lite-split.tgz -C <openipc-dir>
 #    "C:\Program Files\7-Zip\7z.exe" e <openipc-dir>\rootfs.squashfs.fh8856v100 -o<openipc-dir> bin/busybox usr/sbin/fw_printenv lib/libc.so
 #    ren <openipc-dir>\busybox flashcp
 #  (Linux: tar -xzf ... -C D; unsquashfs -d R D/rootfs.squashfs.fh8856v100;
@@ -62,20 +73,29 @@ TELNET_PORT = 2360
 USER, PWD = b"root", b"ipc@hs66"
 
 TOTAL = 0x800000
+# The vendor partitions we TILE the write along (flashcp writes whole mtd devices). The OpenIPC
+# image is laid out across the full 8 MB buffer and then sliced here; this mapping is unchanged.
 VEND = [("mtd0",0x00000,0x50000),("mtd1",0x50000,0x280000),("mtd2",0x2D0000,0x400000),
         ("mtd3",0x6D0000,0xD0000),("mtd4",0x7A0000,0x50000),("mtd5",0x7F0000,0x10000)]
 BOOT_LEN  = 0x40000           # U-Boot code in mtd0 (left unchanged)
 ENV_OFF, ENV_SIZE = 0x40000, 0x10000
-KERN_OFF, KERN_MAX = 0x50000, 0x200000
-ROOT_OFF, ROOT_MAX = 0x250000, 0x500000
-RDATA_OFF = 0x750000
+# SPLIT NOR layout (OpenIPC release >= 2026-12-17): ONE firmware.bin = a uImage with the squashfs
+# straight after it, written at 0x50000; the kernel finds both there and carves kernel/rootfs/
+# rootfs_data out of everything up to the end of the flash. mtdparts has no fixed kernel/rootfs/
+# factory slots -> `-(firmware)`. (Legacy build <= 2026-12-16 used fixed slots: uImage @0x50000,
+# rootfs @0x250000, 64k factory @0x7F0000. The current sysupgrade REFUSES that layout; move such a
+# camera with tools/fh_bootupdate.py migrate-pb1.)
+FW_OFF = 0x50000
+FW_MAX = 0x7F0000 - FW_OFF    # 0x7A0000: firmware.bin must fit 0x50000..0x7F0000
 # Last 64 KiB = vendor factory block: product info at 0x7FF000 (magic 0x12345678, factory MAC at +0x0C).
-# KEPT from the backup: U-Boot `bootupdate` (network recovery) returns early without it.
+# KEPT from the backup here so the vendor `bootupdate` stays available for rollback until the reboot.
+# On the split layout the first OpenIPC boot's rootfs_data eventually OVERWRITES it, so the MAC must
+# live in env `ethaddr` (we copy the vendor MAC into it below) -- after that bootupdate is gone.
 FACTORY_OFF = 0x7F0000
 FW_ENV_CONFIG = "/dev/mtd0 0x40000 0x10000 0x1000\n"
 BOOTARGS = ("mem=29M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 "
             "rootfstype=squashfs init=/init "
-            "mtdparts=spi_flash:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)")
+            "mtdparts=spi_flash:256k(boot),64k(env),-(firmware)")
 # U-Boot recovery pause: on this board NO key stops autoboot ("Hit any key to stop
 # autoboot" counts down and boots regardless). So bootcmd starts with `sleep N`, which
 # U-Boot's sleep DOES abort on Ctrl-C -> drops to the U-Boot> prompt over UART. Proven on
@@ -198,18 +218,17 @@ def backup(cam, ip, outdir):
     return a
 
 def build_full(backup8m, openipc_dir):
+    # SPLIT layout: one firmware.bin (uImage + squashfs) at 0x50000; everything after it up to the
+    # factory block is left 0xFF (fresh rootfs_data). The factory block is kept from the backup.
     full=bytearray(b"\xff"*TOTAL)
     full[0:0x50000]=backup8m[0:0x50000]     # vendor U-Boot + env (env is later edited by fw_setenv)
-    full[FACTORY_OFF:TOTAL]=backup8m[FACTORY_OFF:TOTAL]   # factory product info + factory MAC (bootupdate needs it)
-    uimg=open(os.path.join(openipc_dir,"uImage.fh8856v100"),"rb").read()
-    root=open(os.path.join(openipc_dir,"rootfs.squashfs.fh8856v100"),"rb").read()
-    if len(uimg)>KERN_MAX: raise RuntimeError("uImage > 2048k")
-    if len(root)>ROOT_MAX: raise RuntimeError("rootfs > 5120k")
-    if root[:4]!=b"hsqs": raise RuntimeError("rootfs is not squashfs")
-    full[KERN_OFF:KERN_OFF+len(uimg)]=uimg
-    full[ROOT_OFF:ROOT_OFF+len(root)]=root
-    print("[build] uImage %dB @0x50000, rootfs %dB @0x250000"%(len(uimg),len(root)))
-    return bytes(full), uimg, root
+    full[FACTORY_OFF:TOTAL]=backup8m[FACTORY_OFF:TOTAL]   # factory block kept (bootupdate rollback until reboot)
+    fw=open(os.path.join(openipc_dir,"firmware.bin.fh8856v100"),"rb").read()
+    if fw[:4]!=b"\x27\x05\x19\x56": raise RuntimeError("firmware.bin.fh8856v100 is not a uImage (bad magic)")
+    if len(fw)>FW_MAX: raise RuntimeError("firmware.bin is %#x B; must fit 0x50000..0x7F0000 (<= %#x)"%(len(fw),FW_MAX))
+    full[FW_OFF:FW_OFF+len(fw)]=fw
+    print("[build] firmware.bin %dB @0x50000 (split layout: -(firmware) to end of flash)"%len(fw))
+    return bytes(full), fw
 
 def write_slices(full, stage):
     os.makedirs(stage,exist_ok=True); sl={}
@@ -393,7 +412,7 @@ def set_env(cam, bootargs, bootcmd):
     cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config bootargs '%s'"%bootargs)
     cam.run("/tmp/libc.so /tmp/fw_setenv -c /tmp/fw_env.config bootcmd '%s'"%bootcmd)
 
-def verify_readback(cam, ip, orig8m, uimg, root):
+def verify_readback(cam, ip, orig8m, fw):
     print("[verify] pulling the flash back to the PC for checking…")
     rb=dump_flash(cam,ip)
     issues=[]
@@ -403,23 +422,19 @@ def verify_readback(cam, ip, orig8m, uimg, root):
     env=rb[ENV_OFF:ENV_OFF+ENV_SIZE]
     crc_stored=struct.unpack("<I",env[:4])[0]; crc_calc=binascii.crc32(env[4:])&0xffffffff
     if crc_stored!=crc_calc: issues.append("env CRC mismatch (0x%08X != 0x%08X)"%(crc_stored,crc_calc))
-    if BOOTARGS.encode() not in env: issues.append("env does NOT contain the new bootargs")
+    if BOOTARGS.encode() not in env: issues.append("env does NOT contain the new (split) bootargs")
     if BOOTCMD.encode() not in env: issues.append("env does NOT contain the new bootcmd")
     if BOOT_SLEEP > 0 and (b"sleep %d; " % BOOT_SLEEP) not in env:
         issues.append("env bootcmd has NO 'sleep' recovery pause -> Ctrl-C cannot stop "
                       "U-Boot autoboot over UART (only shorting the flash pins could recover)")
-    # kernel
-    if rb[KERN_OFF:KERN_OFF+len(uimg)]!=uimg: issues.append("kernel (uImage) MISMATCH")
-    if set(rb[KERN_OFF+len(uimg):ROOT_OFF])!={0xFF}: issues.append("gap after kernel is not 0xFF")
-    # rootfs
-    if rb[ROOT_OFF:ROOT_OFF+len(root)]!=root: issues.append("rootfs MISMATCH")
-    if set(rb[ROOT_OFF+len(root):RDATA_OFF])!={0xFF}: issues.append("gap after rootfs is not 0xFF")
-    # rootfs_data erased
-    if set(rb[RDATA_OFF:FACTORY_OFF])!={0xFF}: issues.append("rootfs_data (0x750000-0x7F0000) is not erased")
+    # firmware.bin (uImage + squashfs) at 0x50000, byte-exact
+    if rb[FW_OFF:FW_OFF+len(fw)]!=fw: issues.append("firmware.bin (uImage+squashfs @0x50000) MISMATCH")
+    # everything from the end of firmware.bin up to the factory block must be erased (fresh rootfs_data)
+    if set(rb[FW_OFF+len(fw):FACTORY_OFF])!={0xFF}: issues.append("gap after firmware.bin (.. 0x7F0000) is not erased")
     if rb[FACTORY_OFF:TOTAL]!=orig8m[FACTORY_OFF:TOTAL]: issues.append("factory block (0x7F0000) differs from the backup")
     if issues:
         print("[verify] FAILED:"); [print("   - "+x) for x in issues]; return False
-    print("[verify] ALL GOOD: U-Boot preserved, env new (CRC OK), kernel+rootfs match, rootfs_data erased")
+    print("[verify] ALL GOOD: U-Boot preserved, env new (CRC OK), firmware.bin @0x50000 matches, tail erased")
     return True
 
 def rollback(cam, ip, backup_dir, orig_bootargs, orig_bootcmd):
@@ -465,7 +480,7 @@ def main():
     try:
         recon(cam)
         orig=backup(cam,a.ip,a.backup_dir)
-        full,uimg,root=build_full(orig,a.openipc_dir)
+        full,fw=build_full(orig,a.openipc_dir)
         slices=write_slices(full, os.path.join(a.backup_dir,"stage"))
         env0=upload_tools(cam,a.ip,a.openipc_dir)
         oba,obc=fw_getvar(env0,"bootargs"),fw_getvar(env0,"bootcmd")   # for rollback
@@ -498,7 +513,7 @@ def main():
                 if (got or "").lower()!=vendor_mac.lower():
                     # not fatal: the flash is fine, only the IP would differ -> warn, don't roll back
                     print("[mac] WARNING: ethaddr readback does not match — the camera may get a different IP.")
-            ok=verify_readback(cam,a.ip,orig,uimg,root)
+            ok=verify_readback(cam,a.ip,orig,fw)
         except Exception as e:
             print("\n!!! EXCEPTION during flash: %s"%e)
             if not quiesced:

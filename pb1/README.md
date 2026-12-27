@@ -25,24 +25,32 @@ contain each camera's own configuration and factory data.
 
 ## Quick start (stock PB1 → OpenIPC, no UART)
 
-1. Get `openipc.fh8856v100-nor-lite.tgz` (OpenIPC/firmware release `latest`). Into one folder
-   (`--openipc-dir`), put `uImage.fh8856v100` and `rootfs.squashfs.fh8856v100`, plus from that rootfs
-   **`bin/busybox` saved as `flashcp`**, `usr/sbin/fw_printenv` and `lib/libc.so` (the musl loader).
-   In the rootfs, `usr/sbin/flashcp` is only a symlink to busybox; extracted on Windows it becomes an
-   empty file. Busybox picks the applet from the file name. Install `ncat` (Nmap) on the PC.
+> **Layout:** OpenIPC switched the FH8856V100 to the **split NOR layout** on 2026-12-17 — one
+> `firmware.bin` at 0x50000, `mtdparts=…,-(firmware)`, no `factory` partition. Only this layout can
+> `sysupgrade`. The old **fixed-slot** layout (build ≤ 12-16, separate kernel/rootfs + `factory`
+> partition) is refused by the current `sysupgrade`; a camera already on it is moved with
+> `tools/fh_bootupdate.py migrate-pb1` (see [`OPENIPC_PORT.md`](OPENIPC_PORT.md)). The worklog further
+> down records the original fixed-slot install as history.
+
+1. Get `openipc.fh8856v100-nor-lite-split.tgz` (OpenIPC/firmware release `latest`). Into one folder
+   (`--openipc-dir`), put `firmware.bin.fh8856v100` (the image), plus the three flashing tools from the
+   rootfs squashfs: **`bin/busybox` saved as `flashcp`**, `usr/sbin/fw_printenv` and `lib/libc.so` (the
+   musl loader). In the rootfs, `usr/sbin/flashcp` is only a symlink to busybox; extracted on Windows it
+   becomes an empty file. Busybox picks the applet from the file name. Install `ncat` (Nmap) on the PC.
    The layout (also in the script header):
    ```
    <dir>/
-     uImage.fh8856v100            <- from the tgz (.md5sum files may stay)
-     rootfs.squashfs.fh8856v100   <- from the tgz
+     firmware.bin.fh8856v100      <- from the split tgz (the uImage + squashfs image @0x50000)
      flashcp                      <- rootfs bin/busybox, renamed
      fw_printenv                  <- rootfs usr/sbin/fw_printenv
      libc.so                      <- rootfs lib/libc.so
      fw_env.config                (written by the script)
    ```
-   On Windows (`tar` is built in, 7-Zip reads squashfs):
+   On Windows (`tar` is built in, 7-Zip reads squashfs). The three tools come from the rootfs squashfs:
+   extract `rootfs.squashfs.fh8856v100` if the tgz ships it, otherwise carve the squashfs out of
+   `firmware.bin.fh8856v100` (it starts at the `hsqs` magic after the uImage):
    ```powershell
-   tar -xzf openipc.fh8856v100-nor-lite.tgz -C <dir>
+   tar -xzf openipc.fh8856v100-nor-lite-split.tgz -C <dir>
    & "C:\Program Files\7-Zip\7z.exe" e <dir>\rootfs.squashfs.fh8856v100 -o<dir> bin/busybox usr/sbin/fw_printenv lib/libc.so
    Rename-Item <dir>\busybox flashcp
    ```
@@ -53,19 +61,21 @@ contain each camera's own configuration and factory data.
    py -3 pb1\flash_openipc_pb1.py --ip <camera-ip> --openipc-dir <dir> --backup-dir <backup-dir>
    ```
 3. Live flash: add `--execute` (interactive) or `--execute --auto`. **Keep the backup**: it is the
-   only copy of the camera's factory block, MAC included.
+   only copy of the camera's factory block, MAC included. (The split variant of the telnet script is
+   verified offline but not yet re-run on hardware — treat the first unit as sacrificial.)
 
 The script keeps the vendor U-Boot and writes
-`bootcmd=bootupdate; sleep 3; sf probe 0; …`:
-- `bootupdate` gives UART-free recovery through `tools/fh_bootupdate.py`;
+`bootcmd=bootupdate; sleep 3; sf probe 0; …` with `mtdparts=spi_flash:256k(boot),64k(env),-(firmware)`:
+- `bootupdate` gives UART-free recovery through `tools/fh_bootupdate.py` — but only until the first
+  boot's `rootfs_data` overwrites the factory block; after that it returns at once;
 - `sleep 3` lets Ctrl-C over UART reach the `U-Boot>` prompt.
 
-It uses `mtdparts=…,640k(rootfs_data),64k(factory)` so the factory product info that `bootupdate`
-needs survives, and it keeps the camera's MAC.
+Because `rootfs_data` now runs to the end of the flash, the **first boot overwrites the factory block**.
+The script copies the vendor MAC into env `ethaddr` so the camera keeps its address afterwards.
 
 **Telnet password unknown (newer stock firmware)?** Install over the network with the vendor U-Boot's
-`bootupdate` instead: `tools/fh_bootupdate.py build-pb1` + `flash`. The camera keeps its own factory
-block and MAC. See [`OPENIPC_PORT.md`](OPENIPC_PORT.md) → "Install over stock without a telnet login".
+`bootupdate` instead: `tools/fh_bootupdate.py build-pb1 --firmware …` + `flash`. See
+[`OPENIPC_PORT.md`](OPENIPC_PORT.md) → "Install over stock without a telnet login".
 
 ---
 
