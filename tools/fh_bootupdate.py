@@ -23,9 +23,13 @@
 #   flash           answer one camera and send an image (see safety below)
 #   factory-block   make a factory block (64 KiB, product info at +0xF000) from any
 #                   stock mtd5 / flash_8M.bin, with this camera's MAC written in
-#   build-pb4       make an 8 MB PB4 image: vendor mtd0 (U-Boot kept, env at
-#                   0x4F000 rewritten) + OpenIPC kernel + rootfs + the vendor
-#                   factory block 0x7F0000 (product info; bootupdate needs it)
+#   build-pb4       make a PB4 image: vendor U-Boot kept, 4 KiB env at 0x4F000
+#                   rewritten, OpenIPC firmware.bin at 0x50000 (--firmware, split;
+#                   needs --mac). Legacy fixed-slot: --uimage + --rootfs (8 MB, keeps
+#                   the factory block). spi0.0, mem=36M. PB4 Linux cannot fw_setenv.
+#   migrate-pb4     move an already-flashed OpenIPC PB4 off the OLD fixed-slot layout
+#                   onto the split one; keeps/sets env `ethaddr` (--mac or a real one
+#                   in the dump; no fw_setenv on the V200 to fix it later).
 #   build-pb1       make a PB1 image 0x0-0x7EFFFF: vendor U-Boot kept, env block
 #                   0x40000 rewritten, OpenIPC firmware.bin (uImage+squashfs) at
 #                   0x50000 (split NOR layout, OpenIPC >= 2026-12-17). Legacy
@@ -258,13 +262,34 @@ def cmd_flash(a):
     sys.exit("no 'done' within %d s -- check the camera (it may still be writing)" % a.program_timeout)
 
 
-# ---------------------------------------------------------------- build-pb4
+# ---------------------------------------------------------------- build-pb4 / migrate-pb4
+# PB4 (FH8856V200): the SAME split-vs-fixed-slot story as the PB1, with three PB4 differences that
+# matter here: the flash master is `spi0.0` (not `spi_flash`), bootargs use `mem=36M`, and the env
+# is a 4 KiB slot at 0x4F000 (U-Boot code runs 0x0..0x48380; 0x40000..0x4F000 is still U-Boot).
+#
+# *** PB4-only trap: Linux `fw_setenv` cannot write this env. *** The V200 kernel (4.9.129, m25p80)
+# only erases in 64 KiB units, and the env is an unaligned 4 KiB slot, so MEMERASE returns EINVAL.
+# The env is set only from U-Boot (UART) or over the network by the vendor `bootupdate` (what these
+# builders produce). Consequence for SPLIT: the first boot overwrites the factory block and loses
+# `bootupdate`, and after that the MAC lives ONLY in env `ethaddr` which Linux cannot change -- so
+# `--mac` is REQUIRED for build-pb4 --firmware and for migrate-pb4 (there is no first-boot
+# `fw_setenv ethaddr` fallback as on the PB1). Bake the real MAC in now or it is gone.
+#
+# NOTE: whether the OpenIPC FH8856V200 release has gone split-only (as the V100 did on 2026-12-17)
+# is not confirmed here -- this mirrors the PB1 change so the split path is ready. Check the release
+# ships `firmware.bin.fh8856v200` before relying on --firmware; legacy --uimage/--rootfs still works.
 PB4_ENV_OFF, PB4_ENV_SIZE = 0x4F000, 0x1000
+PB4_FW_OFF = 0x50000
+PB4_IMAGE_END = 0x7F0000
+PB4_FW_MAX = PB4_IMAGE_END - PB4_FW_OFF           # 0x7A0000: firmware.bin must fit 0x50000..0x7F0000
+PB4_BOOTCMD_TAIL = "sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000"
+PB4_BOOTARGS_SPLIT = ("mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init "
+                      "mtdparts=spi0.0:256k(boot),64k(env),-(firmware)")
+# legacy fixed-slot (<= 2026-12-16):
 PB4_KERN, PB4_KERN_MAX = 0x50000, 0x200000
 PB4_ROOT, PB4_ROOT_MAX = 0x250000, 0x500000
-PB4_BOOTARGS = ("mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init "
-                "mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)")
-PB4_BOOTCMD_TAIL = "sleep 3; sf probe 0; sf read 0xA1000000 0x50000 0x200000; bootm 0xA1000000"
+PB4_BOOTARGS_FIXED = ("mem=36M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init "
+                      "mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),640k(rootfs_data),64k(factory)")
 
 def env_parse(blob):
     out = []
@@ -282,43 +307,129 @@ def env_build(pairs, size):
     body += b"\xff" * (size - 4 - len(body))
     return struct.pack("<I", zlib.crc32(body) & 0xffffffff) + body
 
-def cmd_build_pb4(a):
-    flash = bytearray(open(a.backup, "rb").read())
+def _pb4_load_dump(path, require_stock):
+    flash = bytearray(open(path, "rb").read())
     if len(flash) != FLASH_MAX:
-        sys.exit("--backup must be the full 8 MB dump")
+        sys.exit("--backup must be a full 8 MB PB4 dump (flash_8M.bin)")
     env = bytes(flash[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE])
     if struct.unpack_from("<I", env)[0] != zlib.crc32(env[4:]) & 0xffffffff:
         sys.exit("the backup's env at 0x4F000 has a bad CRC -- not a PB4 dump?")
     pairs = env_parse(env)
     d = dict(pairs)
-    if d.get("product") != "PB":
-        sys.exit("env product=%r, expected PB" % d.get("product"))
-    bootcmd = ("bootupdate; " if not a.no_bootupdate else "") + PB4_BOOTCMD_TAIL
-    new = {"bootargs": PB4_BOOTARGS, "bootcmd": bootcmd}
-    if a.mac:
-        new["ethaddr"] = a.mac
-    pairs = [(k, new.pop(k, v)) for k, v in pairs] + list(new.items())
-    uimg = open(a.uimage, "rb").read()
-    root = open(a.rootfs, "rb").read()
-    if uimg[:4] != b"\x27\x05\x19\x56" or len(uimg) > PB4_KERN_MAX:
-        sys.exit("bad uImage (magic/size)")
-    if root[:4] != b"hsqs" or len(root) > PB4_ROOT_MAX:
-        sys.exit("bad rootfs (magic/size)")
-    out = bytearray(b"\xff" * FLASH_MAX)
-    out[0:BOOT_END] = flash[0:BOOT_END]                       # vendor U-Boot kept byte for byte
-    out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE] = env_build(pairs, PB4_ENV_SIZE)
-    out[PB4_KERN:PB4_KERN + len(uimg)] = uimg
-    out[PB4_ROOT:PB4_ROOT + len(root)] = root                 # 0x750000-0x7EFFFF stays 0xFF = empty rootfs_data
-    out[PRODUCT_INFO & ~0xffff:] = flash[PRODUCT_INFO & ~0xffff:]   # factory block kept (bootupdate + factory MAC)
-    if out[PRODUCT_INFO:PRODUCT_INFO + 4] != PI_MAGIC:
-        print("[build] WARNING: the backup has no product info at %#x -- bootupdate will not work" % PRODUCT_INFO)
-    assert out[0:PB4_ENV_OFF] == flash[0:PB4_ENV_OFF]
-    if os.path.dirname(a.out):
-        os.makedirs(os.path.dirname(a.out), exist_ok=True)
-    open(a.out, "wb").write(out)
-    print("[build] %s written (8 MB). env at 0x4F000:" % a.out)
+    if "spi0.0:" not in d.get("bootargs", ""):
+        sys.exit("env bootargs %r has no spi0.0 mtdparts -- not a PB4 (FH8856V200) dump?" % d.get("bootargs"))
+    if require_stock and d.get("product") != "PB":
+        sys.exit("env product=%r, expected PB -- not a stock PB4 dump" % d.get("product"))
+    return flash, pairs
+
+
+def _pb4_env_split(pairs, keep_bootupdate, mac):
+    # The caller guarantees a real MAC is available (either --mac here, or an existing real ethaddr
+    # in the dump for migrate). PB4 Linux cannot fw_setenv and split loses the factory block on the
+    # first boot, so the MAC must be in this env now; there is no later way to set it short of UART.
+    bootcmd = ("bootupdate; " if keep_bootupdate else "") + PB4_BOOTCMD_TAIL
+    new = {"bootargs": PB4_BOOTARGS_SPLIT, "bootcmd": bootcmd}
+    if mac:
+        new["ethaddr"] = ":".join("%02x" % b for b in parse_mac(mac))
+    # when --mac is omitted (migrate) keep the dump's own ethaddr
+    return [(k, new.pop(k, v)) for k, v in pairs] + list(new.items())
+
+
+def _pb4_write_split(flash, pairs, fw, out_path, note):
+    if fw[:4] != UIMG_MAGIC:
+        sys.exit("firmware.bin must start with a uImage (magic 27051956); got %s" % fw[:4].hex())
+    if len(fw) > PB4_FW_MAX:
+        sys.exit("firmware.bin is %#x bytes; it must fit 0x50000..0x7F0000 (<= %#x)" % (len(fw), PB4_FW_MAX))
+    out = bytearray(b"\xff" * PB4_IMAGE_END)
+    out[0:PB4_ENV_OFF] = flash[0:PB4_ENV_OFF]                 # vendor U-Boot code (0x0..0x4F000) kept byte for byte
+    out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE] = env_build(pairs, PB4_ENV_SIZE)   # 4 KiB env @0x4F000
+    out[PB4_FW_OFF:PB4_FW_OFF + len(fw)] = fw                 # uImage+squashfs; the rest stays 0xFF = fresh rootfs_data
+    assert len(out) == PB4_IMAGE_END and out[0:PB4_ENV_OFF] == flash[0:PB4_ENV_OFF]
+    if os.path.dirname(out_path):
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    open(out_path, "wb").write(out)
+    print("[build] %s written (%#x bytes = up to the factory block, which is NOT included). %s" % (out_path, PB4_IMAGE_END, note))
+    print("[build] firmware.bin %#x B at 0x50000 (split: -(firmware) runs to the end of flash). env at 0x4F000:" % len(fw))
     for k, v in env_parse(bytes(out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE])):
         print("   %s=%s" % (k, v))
+    return out
+
+
+def cmd_build_pb4(a):
+    split = bool(a.firmware)
+    legacy = bool(a.uimage or a.rootfs)
+    if split == legacy:
+        sys.exit("give EITHER --firmware FILE (split layout, OpenIPC >= split release) "
+                 "OR --uimage U --rootfs R (legacy fixed-slot)")
+    if legacy and not (a.uimage and a.rootfs):
+        sys.exit("legacy fixed-slot needs BOTH --uimage and --rootfs")
+    flash, pairs = _pb4_load_dump(a.backup, require_stock=True)
+
+    if split:
+        if not a.mac:
+            sys.exit("--mac is REQUIRED for the PB4 split layout: the stock env only has the "
+                     "10:20:30:40:50:60 placeholder, Linux cannot fw_setenv on the V200, and the "
+                     "split layout overwrites the factory block on the first boot -- so the MAC "
+                     "must be baked into the env now. Pass --mac <this camera's MAC from mac.conf>.")
+        pairs = _pb4_env_split(pairs, not a.no_bootupdate, a.mac)
+        fw = open(a.firmware, "rb").read()
+        _pb4_write_split(flash, pairs, fw, a.out, "split layout.")
+    else:
+        bootcmd = ("bootupdate; " if not a.no_bootupdate else "") + PB4_BOOTCMD_TAIL
+        new = {"bootargs": PB4_BOOTARGS_FIXED, "bootcmd": bootcmd}
+        if a.mac:
+            new["ethaddr"] = ":".join("%02x" % b for b in parse_mac(a.mac))
+        pairs = [(k, new.pop(k, v)) for k, v in pairs] + list(new.items())
+        uimg = open(a.uimage, "rb").read()
+        root = open(a.rootfs, "rb").read()
+        if uimg[:4] != UIMG_MAGIC or len(uimg) > PB4_KERN_MAX:
+            sys.exit("bad uImage (magic/size)")
+        if root[:4] != b"hsqs" or len(root) > PB4_ROOT_MAX:
+            sys.exit("bad rootfs (magic/size)")
+        out = bytearray(b"\xff" * FLASH_MAX)
+        out[0:BOOT_END] = flash[0:BOOT_END]                       # vendor U-Boot kept byte for byte
+        out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE] = env_build(pairs, PB4_ENV_SIZE)
+        out[PB4_KERN:PB4_KERN + len(uimg)] = uimg
+        out[PB4_ROOT:PB4_ROOT + len(root)] = root                 # 0x750000-0x7EFFFF stays 0xFF = empty rootfs_data
+        out[PRODUCT_INFO & ~0xffff:] = flash[PRODUCT_INFO & ~0xffff:]   # factory block kept (bootupdate + factory MAC)
+        if out[PRODUCT_INFO:PRODUCT_INFO + 4] != PI_MAGIC:
+            print("[build] WARNING: the backup has no product info at %#x -- bootupdate will not work" % PRODUCT_INFO)
+        assert out[0:PB4_ENV_OFF] == flash[0:PB4_ENV_OFF]
+        if os.path.dirname(a.out):
+            os.makedirs(os.path.dirname(a.out), exist_ok=True)
+        open(a.out, "wb").write(out)
+        print("[build] %s written (8 MB, LEGACY fixed-slot). env at 0x4F000:" % a.out)
+        for k, v in env_parse(bytes(out[PB4_ENV_OFF:PB4_ENV_OFF + PB4_ENV_SIZE])):
+            print("   %s=%s" % (k, v))
+        print("[build] WARNING: the current OpenIPC `sysupgrade` REFUSES this fixed-slot layout. Use --firmware "
+              "(split) unless you specifically need a legacy build; a split camera can still `sysupgrade`.")
+        if not a.mac:
+            print("[build] no ethaddr set: on the fixed-slot layout OpenIPC reads the factory block, or set it "
+                  "from U-Boot (Linux fw_setenv cannot write the V200 env).")
+    print("[build] flash: fh_bootupdate.py flash --image %s --current <this camera's dump, or the same stock"
+          " dump> --allow-env-block" % a.out)
+
+
+def cmd_migrate_pb4(a):
+    # An already-flashed OpenIPC PB4 on the OLD fixed-slot layout -> the split layout, as one
+    # bootupdate image. The fixed-slot camera still has its factory block, so `bootupdate` works one
+    # last time. We keep its U-Boot and rewrite the 4 KiB env @0x4F000 to the split bootargs/bootcmd,
+    # and put firmware.bin at 0x50000. Because PB4 Linux cannot fw_setenv, the env written here is
+    # the only MAC the split camera will ever have -> require a real ethaddr (from the dump or --mac).
+    flash, pairs = _pb4_load_dump(a.backup, require_stock=False)
+    eth = dict(pairs).get("ethaddr")
+    if not a.mac and (not eth or eth.lower() == "10:20:30:40:50:60"):
+        sys.exit("the dump's env has no real ethaddr (%r). On the split layout the factory block is "
+                 "overwritten on the first boot and PB4 Linux cannot fw_setenv, so the MAC has nowhere "
+                 "else to live. Pass --mac <this camera's MAC>." % eth)
+    pairs = _pb4_env_split(pairs, not a.no_bootupdate, a.mac)
+    fw = open(a.firmware, "rb").read()
+    _pb4_write_split(flash, pairs, fw, a.out, "split layout (migrated from fixed-slot).")
+    print("[migrate] flash it from the camera's own dump, then reboot and power-cycle once after it is up:")
+    print("[migrate]   fh_bootupdate.py flash --image %s --current %s --allow-env-block --camera-broadcast <LAN bcast>"
+          % (a.out, a.backup))
+    print("[migrate] then `sysupgrade -k -r` works again. bootupdate recovery is gone after the first boot "
+          "(it overwrites the factory block).")
 
 
 # ---------------------------------------------------------------- build-pb1 / migrate-pb1
@@ -544,12 +655,23 @@ def main():
                    help="stock mtd5.bin (64 KiB) or a full 8 MB dump; e.g. the repo's pb1/mtd_complete/mtd5 or pb4/mtd/mtd5")
     p.add_argument("--mac", help="this camera's MAC to write at +0xF00C (from mac.conf / the sticker); omit to keep it")
     p.add_argument("--out", required=True)
-    p = sub.add_parser("build-pb4", help="build an 8 MB PB4 OpenIPC image with the env rewritten")
-    p.add_argument("--backup", required=True, help="full 8 MB dump of this camera")
-    p.add_argument("--uimage", required=True)
-    p.add_argument("--rootfs", required=True)
-    p.add_argument("--mac", help="ethaddr to store (e.g. from mac.conf)")
+    p = sub.add_parser("build-pb4", help="build a PB4 OpenIPC image (split or legacy) with the env rewritten")
+    p.add_argument("--backup", required=True, help="full 8 MB stock PB4 dump of this camera")
+    p.add_argument("--firmware", help="SPLIT layout: firmware.bin.fh8856v200 (uImage + squashfs) placed at 0x50000; "
+                                      "needs --mac (PB4 Linux cannot fw_setenv, split loses the factory block)")
+    p.add_argument("--uimage", help="LEGACY fixed-slot: uImage.fh8856v200 (use with --rootfs)")
+    p.add_argument("--rootfs", help="LEGACY fixed-slot: rootfs.squashfs.fh8856v200 (use with --uimage)")
+    p.add_argument("--mac", help="ethaddr to store (MAC from mac.conf); REQUIRED for --firmware (split)")
     p.add_argument("--no-bootupdate", action="store_true", help="drop `bootupdate;` from bootcmd (loses network recovery)")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("migrate-pb4", help="move an already-flashed OpenIPC PB4 from the old fixed-slot layout to "
+                                           "the split one (so `sysupgrade` stops refusing it)")
+    p.add_argument("--backup", required=True,
+                   help="full 8 MB dump of THIS OpenIPC camera (ssh: cat /dev/mtd0 .. /dev/mtd5 > current.bin)")
+    p.add_argument("--firmware", required=True, help="firmware.bin.fh8856v200 (split), placed at 0x50000")
+    p.add_argument("--mac", help="override the env ethaddr; default keeps the dump's own (PB4 Linux cannot fw_setenv, "
+                                 "so this is the camera's only MAC after the factory block is gone)")
+    p.add_argument("--no-bootupdate", action="store_true", help="drop `bootupdate;` from bootcmd")
     p.add_argument("--out", required=True)
     p = sub.add_parser("build-pb1", help="build a PB1 OpenIPC image (0x0-0x7EFFFF, factory block excluded) "
                                          "to install over stock without telnet")
@@ -576,6 +698,7 @@ def main():
     if a.cmd == "listen": cmd_listen(a)
     elif a.cmd == "flash": cmd_flash(a)
     elif a.cmd == "build-pb4": cmd_build_pb4(a)
+    elif a.cmd == "migrate-pb4": cmd_migrate_pb4(a)
     elif a.cmd == "build-pb1": cmd_build_pb1(a)
     elif a.cmd == "migrate-pb1": cmd_migrate_pb1(a)
     elif a.cmd == "factory-block": cmd_factory_block(a)

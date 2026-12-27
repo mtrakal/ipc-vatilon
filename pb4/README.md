@@ -55,7 +55,7 @@ UART is optional.
 | Script | Role |
 | --- | --- |
 | [`flash_openipc_pb4_v200.py`](flash_openipc_pb4_v200.py) | Dry run: verified 8 MB backup over the stock telnet, env read test, vendor MAC, UART recipe. Never writes |
-| [`../tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) | `listen` / `flash` / `build-pb4`: talks to the vendor U-Boot's `bootupdate` (no UART); builds the OpenIPC image and restores stock |
+| [`../tools/fh_bootupdate.py`](../tools/fh_bootupdate.py) | `listen` / `flash` / `build-pb4` (split `--firmware` or legacy `--uimage/--rootfs`) / `migrate-pb4`: talks to the vendor U-Boot's `bootupdate` (no UART); builds the OpenIPC image and restores stock |
 | [`../tools/pb4_ram_test.py`](../tools/pb4_ram_test.py) | Runs the OpenIPC majestic from RAM on a stock PB4 (no flash) |
 
 **In short:**
@@ -67,6 +67,16 @@ UART is optional.
 5. `fh_bootupdate.py flash --allow-env-block` → **power-cycle after `DONE`**.
 6. SSH `root`/`12345`, change the password, run the checks.
 7. If it does not boot, `flash` the stock backup back the same way.
+
+> **Split NOR layout.** Newer OpenIPC builds ship one `firmware.bin.fh8856v200` instead of a
+> separate `uImage` + `rootfs.squashfs`; only that layout can `sysupgrade`. Build it with
+> `build-pb4 --firmware firmware.bin.fh8856v200 --mac <MAC>`, and move an already-flashed
+> fixed-slot camera with `migrate-pb4`. **On PB4 `--mac` is mandatory for split** — the V200 can't
+> `fw_setenv` and the split layout loses the factory block on first boot, so the MAC must be baked
+> in now. Details + the fixed-slot-vs-split comparison:
+> [OPENIPC_PORT.md → 4b](OPENIPC_PORT.md#4b-split-nor-layout---firmware-and-migrate-pb4). The 2/2
+> flashed installs used the fixed-slot layout above; split is offline-verified only, not yet re-run
+> on PB4 hardware.
 
 The vendor U-Boot is never rewritten: it is the recovery path. Do not install the OpenIPC U-Boot on
 this board (see OPENIPC_PORT.md).

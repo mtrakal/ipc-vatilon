@@ -146,6 +146,39 @@ It also puts OpenIPC's kernel at 0x50000 and rootfs at 0x250000, leaves an empty
 and keeps the **factory block 0x7F0000–0x7FFFFF**. The printed env is what the camera will boot
 with.
 
+#### 4b. Split NOR layout (`--firmware`) and `migrate-pb4`
+
+Same story as the PB1 (see `pb1/OPENIPC_PORT.md`): newer OpenIPC builds ship **one
+`firmware.bin`** (a uImage with the squashfs straight after it, written at 0x50000) instead of a
+separate `uImage` + `rootfs.squashfs`, with `mtdparts=spi0.0:256k(boot),64k(env),-(firmware)` and
+`root=/dev/mtdblock3`. The kernel carves kernel/rootfs/rootfs_data out of everything to the end of
+flash, so the **first boot overwrites the factory block at 0x7F0000** and `bootupdate` recovery is
+gone after it. Only this layout can `sysupgrade -k -r`; the current `sysupgrade` refuses the
+fixed-slot layout above.
+
+```powershell
+# install over stock (split): --firmware instead of --uimage/--rootfs; --mac is REQUIRED
+py -3 tools\fh_bootupdate.py build-pb4 --backup <bk>\flash_8M.bin --firmware <openipc-dir>\firmware.bin.fh8856v200 --mac <MAC from vendor_mac.txt> --out <bk>\pb4_openipc.bin
+# move an already-flashed fixed-slot OpenIPC PB4 to split (keeps its env ethaddr, or pass --mac)
+py -3 tools\fh_bootupdate.py migrate-pb4 --backup <this camera's 8 MB dump> --firmware <openipc-dir>\firmware.bin.fh8856v200 --out <bk>\pb4_split.bin
+```
+Then flash it exactly as in [step 5](#5-flash-it) (`flash --allow-env-block`).
+
+> **⚠️ PB4-only: `--mac` is mandatory for split, with no second chance.** On the V200 Linux
+> **cannot `fw_setenv`** (4 KiB unaligned env at 0x4F000, 64 KiB-only erase — see the write-test
+> section). On the split layout the factory block is overwritten on the first boot, so after that
+> the MAC lives **only** in env `ethaddr`, which Linux cannot change and `bootupdate` can no longer
+> reach. So the real MAC must be baked into the env now: `build-pb4 --firmware` and `migrate-pb4`
+> **require** `--mac` (migrate accepts an already-real `ethaddr` in the dump instead). Get it wrong
+> and the camera is stuck on a random `02:` MAC until a UART/SPI fix. The fixed-slot layout above
+> does not have this problem (OpenIPC reads the surviving factory block), which is why it stays the
+> documented default until the FH8856V200 release is confirmed split-only.
+
+**Not yet re-run on PB4 hardware.** The 2/2 flashed installs above used the fixed-slot `build-pb4`.
+The split/migrate builders are byte-verified offline against both PB4 dumps (`10.2.1.251`,
+`10.2.1.250`) but no split image has been sent to a PB4 yet — treat the first unit as sacrificial,
+and confirm the OpenIPC FH8856V200 release actually ships `firmware.bin.fh8856v200` first.
+
 ### 5. Flash it
 
 Start the tool, then reboot the camera:
