@@ -266,6 +266,48 @@ The dry run prints a recipe for the `U-Boot>` prompt: press Ctrl-C repeatedly fr
 `bootcmd=bootupdate; sleep 3; …`, and erases only `rootfs_data` (`sf erase 0x750000 0xa0000`).
 Afterwards do step 6.
 
+### UART recovery WITHOUT ethernet: the vendor U-Boot has `loady`/`loadb` (2026-12-28)
+
+This matters for the **split layout**, where `bootupdate` is gone after the first boot and UART
+becomes the only no-chip-clip recovery. The TFTP recipe above needs U-Boot ethernet, and on the
+PB4's internal EPHY that is **unproven** (see the OpenIPC-U-Boot EPHY note below, u-boot#115). So the
+question is whether the camera can be recovered over the **serial line alone**.
+
+**Yes.** The vendor U-Boot 2010.06 in our mtd0 has the serial-download commands compiled in —
+confirmed by the command strings in the dump (`10.2.1.251/flash_full.bin[0:0x50000]`, 2026-12-28):
+
+- `loady` — *"load binary file over serial line (ymodem mode)"*, with the
+  `## Ready for binary (ymodem) download to 0x%08lX at %d bps…` prompt;
+- `loadb` — kermit mode; `loads` — S-Record;
+- a baudrate switch (`## Switch baudrate to %d bps …`) to speed the transfer up;
+- plus `sf probe/read/write/erase` and `setenv`/`saveenv`/`printenv`.
+
+So even if `tftp` does not work on the EPHY, a broken kernel/rootfs on a **split** camera is
+recoverable with nothing but the TTL UART (no SPI clip), as long as the U-Boot code itself is intact
+(our builders never write below 0x50000). Ctrl-C into the prompt during `bootupdate`/`sleep 3`, then:
+
+```
+loady 0xa1000000                 # on the PC: send the image by ymodem (minicom Ctrl-A S; or sb/sx, tio)
+sf probe 0
+sf erase 0x50000 0x7a0000        # the firmware area (adjust to what you are writing)
+sf write 0xa1000000 0x50000 <size from loady's "## Total Size">
+reset
+```
+At 115200 the transfer is ~10 KB/s (≈3 min for a ~1.9 MB kernel, ≈10 min for a ~6 MB firmware);
+raise the baudrate first to speed it up. To go back to stock instead, `loady` the stock `flash_8M.bin`
+and `sf write` it from 0x0 (but then also keep below 0x50000 identical — easier to send only the
+partitions that changed).
+
+**Caveats, still honest:**
+- **The UART pad location on the PB4 is not documented yet** (open items #1/#7 below). Find it once;
+  until then this path is on paper. `loady` being in the binary is proven; a real serial transfer on
+  this silicon has not been run here.
+- **Validate it on a camera that is still fixed-slot** (so `bootupdate` still protects you): find the
+  pads, Ctrl-C to the prompt, `loady` a small blob into RAM at `0xa1000000` **without** any `sf write`,
+  and confirm it arrives. Only then trust UART as the backstop and go split.
+- The one thing this cannot fix is a **dead U-Boot** (power loss during the ~1 s env-block write). That
+  needs an SPI programmer and is independent of fixed-slot vs split — mitigate with stable PoE power.
+
 ## ✅ FIRST FLASHED PB4: OpenIPC installed over the network, no UART (10.2.1.251, 2026-12-04)
 
 The whole procedure below ran end to end on a stock PB4 (FH8856V200, BY25Q64AS, GC4653, stock
@@ -594,7 +636,11 @@ So the MAC depends on OpenIPC being able to **read** the env:
    on (erase) block boundary`. So **set bootargs/bootcmd/ethaddr from U-Boot** (`setenv`/`saveenv`);
    from Linux the V200 flash is UART-only. Alternatively, the env can be written over the network
    by the vendor U-Boot's `bootupdate` (see the section below). The script's dry run reads the env (sector 0x1000) to confirm the
-   location. Still bench-confirm the boot.
+   location. Still bench-confirm the boot. **UART recovery does NOT depend on U-Boot ethernet:** the
+   vendor U-Boot has `loady`/`loadb` (serial download), confirmed in the dump — see
+   [UART recovery WITHOUT ethernet](#uart-recovery-without-ethernet-the-vendor-u-boot-has-loadyloadb-2026-12-28).
+   So a split camera (no `bootupdate` after the first boot) is still recoverable with the TTL UART
+   alone, no SPI clip, as long as the U-Boot code is intact.
 
 7. **UART pads**: no PB4 board photo or UART capture is public yet. In #1610 (comment #135) openipc-ai
    asks PB4 owners for a stock boot capture, U-Boot `printenv` and a full backup (kept private).
