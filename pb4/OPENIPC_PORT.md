@@ -308,6 +308,23 @@ partitions that changed).
 - The one thing this cannot fix is a **dead U-Boot** (power loss during the ~1 s env-block write). That
   needs an SPI programmer and is independent of fixed-slot vs split — mitigate with stable PoE power.
 
+**Why UART is the recovery path on split (and not a kept `bootupdate`).** `bootupdate` needs the
+factory block at `0x7F0000`, and on the split layout that block is permanently lost on the first
+boot — this cannot be avoided by layout tricks. Checked in the OpenIPC kernel source
+(`drivers/mtd/split_layout.c`, [OpenIPC/linux#554](https://github.com/OpenIPC/linux/pull/554) /
+[#559](https://github.com/OpenIPC/linux/pull/559)): `rootfs_data` is registered as
+`offset = data; size = master->size - data`, i.e. **hard-coded to the physical end of the flash**,
+not to the end of the `firmware`/`rootfs` parent. There is no cap, no reserved-tail option, and the
+cmdline `mtdparts=` is ignored except for the `firmware` start offset and `env` — so neither a
+bounded `mtdparts` nor writing the factory bytes into the end of the live `rootfs_data` jffs2 overlay
+keeps `bootupdate` alive (the overlay's GC overwrites them). Reserving the last 64 KiB as a `factory`
+partition would need a few-line patch to `split_layout.c` (that file is byte-identical across all the
+split branches) **plus carrying a kernel fork and re-checking `sysupgrade`** — not worth it for a
+couple of cameras. **Decision: go split, use UART + `loady` as the durable no-open recovery.** If the
+no-open ideal ever matters, the clean route is an upstream RFE to openipc-ai for an optional
+reserved-tail in `split_layout.c`, argued for the Fullhan case (vendor U-Boot is kept, so
+`bootupdate` is the only tool-free recovery).
+
 ## ✅ FIRST FLASHED PB4: OpenIPC installed over the network, no UART (10.2.1.251, 2026-12-04)
 
 The whole procedure below ran end to end on a stock PB4 (FH8856V200, BY25Q64AS, GC4653, stock
